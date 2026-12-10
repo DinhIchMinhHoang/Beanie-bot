@@ -95,7 +95,17 @@ async def test_event_create_rejects_bad_values(storage, etype, value, discount):
     assert "❌" in i.followup.send.call_args.args[0]
 
 
-async def test_event_create_end_times(storage):
+@pytest.mark.parametrize("hh,mm", [(0, 10), (12, 0), (20, 37), (23, 50)])
+async def test_event_create_end_times(storage, monkeypatch, hh, mm):
+    # frozen clock: both events get the SAME starts_at (like a coarse Windows clock) and any time of day works
+    fixed = datetime(2026, 12, 10, hh, mm, 5, tzinfo=VN)
+
+    class FrozenDT(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed
+
+    monkeypatch.setattr(eco, "datetime", FrozenDT)
     cog = make_cog(storage)
     await EconomyFeature.event_create_cmd.callback(cog, interaction(), "shop_discount", 30, 5, "x")
     ev = storage.get_all_events_for_guild(GID)[0]

@@ -352,7 +352,7 @@ async def test_T11_voice_restart_time_since_checkpoint_recorded(storage, monkeyp
 
 def make_birthday(storage, sent):
     ch = MagicMock()
-    ch.send = AsyncMock(side_effect=lambda msg: sent.append(msg))
+    ch.send = AsyncMock(side_effect=lambda *a, **kw: sent.append(kw))
     bot = _bot(_guild())
     bot.get_channel = lambda cid: ch if cid == 900 else None
     bot.fetch_user = AsyncMock(return_value=SimpleNamespace(display_name="Bob"))

@@ -13,6 +13,7 @@ from datetime import datetime
 
 # Import validation and permission utilities
 from core.validation import Validator
+from core.banners import build_birthday_embed, join_names
 from core.permissions import admin_only
 
 
@@ -76,25 +77,36 @@ class BirthdayFeature(commands.Cog):
                     continue  # Skip if no birthday channel configured
 
                 all_ok = True
+                celebrants = []  # (user_id, display name, avatar url)
                 for user_id, date_str in self.load_birthdays(guild.id).items():
                     if date_str != today_str:
                         continue
                     try:
                         member = await self.bot.fetch_user(int(user_id))
-                        name = member.display_name if member else f"<@{user_id}>"
-                        wish = random.choice(self.config.BIRTHDAY_WISHES).format(name=name)
+                        name = member.display_name if member else f"User {user_id}"
+                        avatar = getattr(getattr(member, "display_avatar", None), "url", None)
+                        celebrants.append((int(user_id), name, avatar if isinstance(avatar, str) else None))
                     except Exception:
                         logging.exception(f"Failed to build birthday wish in guild {guild.id}")
                         all_ok = False
-                        continue
 
-                    # Send the wish to every configured birthday channel.
+                if celebrants:
+                    names = [c[1] for c in celebrants]
+                    wish = random.choice(self.config.BIRTHDAY_WISHES).format(name=join_names(names))
+                    embed = build_birthday_embed(
+                        names, wish=wish, avatar_url=celebrants[0][2], date_label=now.strftime("%d/%m/%Y")
+                    )
+                    mentions = " ".join(f"<@{c[0]}>" for c in celebrants)
+                    allowed = discord.AllowedMentions(
+                        users=[discord.Object(id=c[0]) for c in celebrants], roles=False, everyone=False
+                    )
+                    # One message per day-group to every configured birthday channel.
                     for channel_id in birthday_channel_ids:
                         channel = self.bot.get_channel(channel_id)
                         if not channel:
                             continue
                         try:
-                            await channel.send(wish)
+                            await channel.send(content=mentions, embed=embed, allowed_mentions=allowed)
                         except Exception:
                             logging.exception(
                                 f"Failed to send birthday wish in guild {guild.id}, channel {channel_id}"

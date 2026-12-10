@@ -1,38 +1,48 @@
 {
-  "version": "v2.1.0",
-  "title": "\uD83C\uDFAE Beanie Bot v2.1.0 \u2014 Chaos Minecraft Server & Fixes",
-  "color": "purple",
+  "version": "v3.0.0",
+  "title": "🚀 Beanie Bot v3.0.0 — Đại tu hệ thống",
+  "color": "gold",
   "fields": [
     {
-      "name": "\uD83E\uDDE0 M\u00F4 H\u00ECnh AI M\u1EDBi",
-      "value": "- Chuy\u1EC3n t\u1EEB **Gemini 2.5 Flash** sang **DeepSeek V4 Flash Free**\n- Dung l\u01B0\u1EE3ng context **l\u1EDBn h\u01A1n nhi\u1EC1u** \u2014 nh\u1EDB \u0111\u01B0\u1EE3c nhi\u1EC1u h\u1ED9i tho\u1EA1i h\u01A1n\n- T\u1ED1c \u0111\u1ED9 ph\u1EA3n h\u1ED3i nhanh, \u1ED5n \u0111\u1ECBnh qua OpenCode API",
+      "name": "🧠 AI hiểu dữ liệu server",
+      "value": "- Hỏi AI về giờ voice, coin, sinh nhật, event, kênh của server\n- AI chỉ đọc dữ liệu, chỉ trong server này\n- Thông tin riêng tư của bạn thì chỉ mình bạn thấy\n- AI biết hướng dẫn lệnh: hỏi \"muốn làm X dùng lệnh nào\" là có câu trả lời",
       "inline": false
     },
     {
-      "name": "\uD83E\uDD16 /beanie Gi\u1EDD L\u00E0 AI Agent",
-      "value": "- **Tr\u00F2 chuy\u1EC7n t\u1EF1 nhi\u00EAn** v\u1EABn nh\u01B0 c\u0169 \u2014 chat /beanie nh\u01B0 b\u00ECnh th\u01B0\u1EDDng\n- **M\u1EDBi: AI t\u1EF1 \u0111\u1ED9ng d\u00F9ng t\u00EDnh n\u0103ng bot** \u2014 kh\u00F4ng c\u1EA7n nh\u1EDB l\u1EC7nh slash!\n  \u2022 `/beanie cho xem rank c\u1EE7a tao` \u2192 t\u1EF1 tra rank\n  \u2022 `/beanie tao c\u00F2n bao nhi\u00EAu coin` \u2192 xem s\u1ED1 d\u01B0\n  \u2022 `/beanie ai \u0111ang d\u1EABn \u0111\u1EA7u` \u2192 xem leaderboard\n  \u2022 `/beanie trong shop c\u00F3 g\u00EC` \u2192 xem danh s\u00E1ch item\n  \u2022 `/beanie check server MC` \u2192 ki\u1EC3m tra Minecraft server",
+      "name": "🤖 AI bền hơn",
+      "value": "- Ưu tiên model miễn phí\n- Tự chuyển model khác khi gặp lỗi\n- Trả lời gọn hơn",
       "inline": false
     },
     {
-      "name": "\u2699\uFE0F C\u00E1ch Ho\u1EA1t \u0110\u1ED9ng",
-      "value": "- B\u1EA1n ch\u1EC9 c\u1EA7n **n\u00F3i y\u00EAu c\u1EA7u b\u1EB1ng gi\u1ECDng t\u1EF1 nhi\u00EAn** \u2014 AI t\u1EF1 hi\u1EC3u v\u00E0 l\u00E0m\n- V\u00ED d\u1EE5: `/beanie g\u1EEDi 50 coin cho @b\u1EA1n` thay v\u00EC nh\u1EDB `/gift`\n- K\u1EBFt qu\u1EA3 hi\u1EC7n ra trong chat, AI gi\u1EA3i th\u00EDch b\u1EB1ng gi\u1ECDng Beanie quen thu\u1ED9c\n- V\u1EABn gi\u1EEF \u0111\u1EA7y \u0111\u1EE7 **l\u1EC7nh slash** c\u0169 \u2014 kh\u00F4ng m\u1EA5t g\u00EC, ch\u1EC9 th\u00EAm c\u00E1ch m\u1EDBi",
+      "name": "💰 Kinh tế đúng hơn",
+      "value": "- Giảm giá trong shop áp dụng đúng\n- /event tạo sự kiện thật sự có tác dụng\n- Mua và tặng coin có nút xác nhận\n- Không còn mất coin hoặc mua đúp khi bot gặp lỗi\n- Giờ đã mua không bị tính hai lần",
       "inline": false
     },
     {
-      "name": "\uD83D\uDCC8 C\u1EA3i Thi\u1EC7n B\u1ED9 Nh\u1EDB",
-      "value": "- T\u0103ng gi\u1EDBi h\u1EA1n b\u1ED9 nh\u1EDB t\u1EEB **200 \u2192 300 tin nh\u1EAFn** tr\u01B0\u1EDBc khi lockdown\n- \u0110\u1ECBnh d\u1EA1ng memory m\u1EDBi h\u1ED7 tr\u1EE3 tool calls \u2014 AI nh\u1EDB \u0111\u01B0\u1EE3c c\u00E1c h\u00E0nh \u0111\u1ED9ng \u0111\u00E3 l\u00E0m\n- V\u1EABn gi\u1EEF c\u01A1 ch\u1EBF **lockdown 1 gi\u1EDD** v\u00E0 **rate limiter** \u0111\u1EC3 tr\u00E1nh spam",
+      "name": "🎙️ Voice & xếp hạng",
+      "value": "- Không mất giờ voice khi bot khởi động lại\n- Kênh AFK không tính giờ\n- Bot không còn lọt vào bảng xếp hạng\n- Reset tháng an toàn, kể cả khi bot tắt lâu\n- Xem được tổng giờ từ trước đến nay",
       "inline": false
     },
     {
-      "name": "\uD83C\uDFAE Minecraft Server M\u1EDBi",
-      "value": "- VM m\u1EDBi: `20.2.140.93` (2 vCPU, 7.7GB RAM)\n- Server: **Chaos Modpack** Forge 1.20.1-47.4.20\n- 198 mods, th\u1EBF gi\u1EDBi 22GB d\u00E0i h\u01A1n, th\u1EDDi gian reset v\u1EC1 ng\u00E0y 1\n- Cracked (`online-mode=false`), RAM 6G, screen + systemd\n- RCON t\u00EDch h\u1EE3p, `/beanie check server` ho\u1EA1t \u0111\u1ED9ng tr\u1EDF l\u1EA1i",
+      "name": "🎂 Banner mới",
+      "value": "- Sinh nhật và Hall of Fame có banner đẹp hơn\n- Không còn lỗi khi bảng xếp hạng quá dài",
       "inline": false
     },
     {
-      "name": "\uD83D\uDD27 K\u1EF9 Thu\u1EADt",
-      "value": "- Thay th\u1EBF `google-genai` \u2192 `AsyncOpenAI` v\u1EDBi OpenCode API\n- Module `features/agent.py` m\u1EDBi \u2014 tool registry, dispatch, system prompt\n- Tool definitions theo chu\u1EA9n OpenAI function calling\n- API base: `opencode.ai/zen/go/v1` \u2022 Model: `deepseek-v4-flash`",
+      "name": "🔊 Âm thanh vào phòng",
+      "value": "- Lưu riêng theo từng server\n- Kiểm tra file khi tải lên\n- Không mất file khi gặp lỗi",
+      "inline": false
+    },
+    {
+      "name": "⛏️ Minecraft",
+      "value": "- Ai cũng dùng được, nhưng lệnh nguy hiểm bị chặn\n- Có giới hạn tốc độ để tránh spam\n- Chờ server mới",
+      "inline": false
+    },
+    {
+      "name": "🛠️ Hạ tầng",
+      "value": "- Chạy bằng Docker\n- Sao lưu dữ liệu hằng ngày\n- Tự động cập nhật và tự quay lại bản cũ nếu lỗi\n- Có log để truy vết sự cố\n- Lúc cập nhật, bot có thể gián đoạn vài giây",
       "inline": false
     }
   ],
-  "footer": "Beanie Bot v2.1.0 \u2022 Chaos server ch\u00EDnh th\u1EE9c online \u2708\uFE0F"
+  "footer": "Beanie Bot v3.0.0 • Cảm ơn mọi người đã góp ý ❤️"
 }

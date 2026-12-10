@@ -37,7 +37,7 @@ async def test_birthday_marker_not_set_when_send_fails_then_retried(storage, mon
     f.bot.get_channel(900).send = AsyncMock(side_effect=RuntimeError("boom"))
     await f.birthday_check.coro(f)
     assert "last_birthday_post_date" not in storage.load_state(GID)
-    f.bot.get_channel(900).send = AsyncMock(side_effect=lambda m: sent.append(m))
+    f.bot.get_channel(900).send = AsyncMock(side_effect=lambda *a, **kw: sent.append(kw))
     await f.birthday_check.coro(f)
     assert len(sent) == 1
 

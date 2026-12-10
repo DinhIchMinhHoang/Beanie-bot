@@ -102,7 +102,7 @@ async def test_multi_round_tool_loop_passes_tools_every_call(make_feature):
     assert len(client.calls) == 3
     assert all(c["tools"] for c in client.calls)
     assert msg.reply.call_args[0][0] == "xong"
-    assert _roles(f) == ["user", "assistant", "tool", "assistant", "tool", "assistant"]
+    assert _roles(f) == ["user", "assistant"]  # tool plumbing dropped after the turn (privacy)
     assert f.turn_count(f.chat_memory[TEST_GUILD_ID]) == 2  # tool plumbing does not count
     assert f.ai_processing[TEST_GUILD_ID] is False
 
@@ -112,9 +112,38 @@ async def test_rounds_cap_returns_graceful_message(make_feature):
     f = make_feature(client)
     msg = _message()
     await _run(f, msg)
-    assert len(client.calls) == 5  # 4 tool rounds + the call that still asked for tools
+    assert len(client.calls) == 6  # 4 tool rounds + capped call + tools-less final call that still asked for tools
     assert msg.reply.call_args[0][0] == TOO_MANY_ROUNDS_MSG
     assert f.ai_processing[TEST_GUILD_ID] is False
+
+
+def _assert_no_orphans(messages):
+    ids = {tc["id"] for m in messages if m.get("tool_calls") for tc in m["tool_calls"]}
+    assert ids == {m["tool_call_id"] for m in messages if m["role"] == "tool"}
+
+
+async def test_rounds_cap_final_call_without_tools_writes_answer(make_feature):
+    client = FakeClient([_resp(tool_calls=[_tc(f"c{i}", "rank_help")]) for i in range(5)] + [_resp("tổng kết nè")])
+    f = make_feature(client)
+    msg = _message()
+    await _run(f, msg)
+    assert len(client.calls) == 6
+    assert all("tools" in c for c in client.calls[:5])
+    final = client.calls[5]
+    assert "tools" not in final and "tool_choice" not in final
+    assert final["messages"][-1]["role"] == "system" and "Không gọi công cụ" in final["messages"][-1]["content"]
+    _assert_no_orphans(final["messages"])
+    assert msg.reply.call_args[0][0] == "tổng kết nè"
+    assert _roles(f) == ["user", "assistant"]  # hint and tool plumbing never reach memory
+
+
+async def test_rounds_cap_final_call_failure_falls_back(make_feature):
+    client = FakeClient([_resp(tool_calls=[_tc(f"c{i}", "rank_help")]) for i in range(5)] + [ValueError("boom")])
+    f = make_feature(client)
+    msg = _message()
+    await _run(f, msg)
+    assert msg.reply.call_args[0][0] == TOO_MANY_ROUNDS_MSG
+    assert _roles(f) == ["user", "assistant"]
 
 
 async def test_bad_json_arguments_become_tool_error(make_feature):
