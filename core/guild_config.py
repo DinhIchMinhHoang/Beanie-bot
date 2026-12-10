@@ -3,6 +3,7 @@ Guild Configuration Manager
 Handles per-guild settings and data paths
 """
 
+import copy
 import os
 import logging
 from typing import List
@@ -27,7 +28,8 @@ class GuildConfig:
         self.sfx_dir = os.path.join(self.data_dir, "sfx")
         self.guild_dir = os.path.join(self.guilds_dir, self.guild_id)
         self._config = self._load_guild_config()
-    
+        self._persisted = copy.deepcopy(self._config)
+
     def _ensure_guild_directory(self):
         """Create guild directory structure if it doesn't exist."""
         os.makedirs(self.guild_dir, exist_ok=True)
@@ -94,9 +96,14 @@ class GuildConfig:
         """Save guild configuration."""
         try:
             get_storage(self.base_dir).save_guild_config(int(self.guild_id), config)
+            self._persisted = copy.deepcopy(config)
             logging.info(f"Saved guild config for {self.guild_id}")
         except Exception as e:
             logging.error(f"Failed to save guild config for {self.guild_id}: {e}")
+            # Keep memory equal to what is on disk, and let the caller know.
+            if hasattr(self, "_persisted"):
+                self._config = copy.deepcopy(self._persisted)
+            raise
     
     # --- Channel/Role ID Methods ---
     
@@ -209,19 +216,24 @@ class GuildConfig:
         """Check if a feature is enabled for this guild."""
         return self._config.get("features", {}).get(feature_name, True)
     
-    # --- Global SFX Methods ---
-    
+    # --- SFX path helpers (always anchored at resolve_base_dir(), never cwd-relative) ---
+
     @classmethod
-    def get_user_sfx_path(cls, user_id: int) -> str:
-        """Get path for user's custom entrance sound (global)."""
-        return os.path.join(resolve_base_dir(), cls.SFX_DIR, f"{user_id}.mp3")
-    
+    def get_sfx_tmp_dir(cls) -> str:
+        return os.path.join(resolve_base_dir(), cls.SFX_DIR, "tmp")
+
     @classmethod
-    def get_temp_tts_path(cls, user_id: int) -> str:
-        """Get path for temporary TTS file (global)."""
-        import time
-        timestamp = int(time.time() * 1000)
-        return os.path.join(resolve_base_dir(), cls.SFX_DIR, f"temp_{user_id}_{timestamp}.mp3")
+    def get_user_sfx_path(cls, guild_id, user_id, ext: str = ".mp3") -> str:
+        """Per-guild custom entrance sound: <base>/data/sfx/<guild_id>/custom_<uid><ext>."""
+        return os.path.join(resolve_base_dir(), cls.SFX_DIR, str(int(guild_id)), f"custom_{int(user_id)}{ext}")
+
+    @classmethod
+    def get_temp_tts_path(cls, prefix: str = "tts", ext: str = ".mp3") -> str:
+        """Unique temp file under <base>/data/sfx/tmp/ (dir is created)."""
+        import uuid
+        d = cls.get_sfx_tmp_dir()
+        os.makedirs(d, exist_ok=True)
+        return os.path.join(d, f"{prefix}_{uuid.uuid4().hex}{ext}")
 
 
 class GuildConfigManager:

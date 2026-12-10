@@ -22,8 +22,8 @@ class BirthdayFeature(commands.Cog):
     def __init__(self, bot, config):
         self.bot = bot
         self.config = config
-        self.last_birthday_check = None  # Track last birthday check date
-        
+        self.last_birthday_check = None  # legacy, unused: the real marker is persisted in guild_state
+
         # Start the birthday checking task
         self.birthday_check.start()
         logging.info("BirthdayFeature initialized")
@@ -58,39 +58,34 @@ class BirthdayFeature(commands.Cog):
         """Check birthdays at midnight (00:00) Hanoi time and send wishes."""
         await self.bot.wait_until_ready()
         now = datetime.now(self.config.VIETNAM_TZ)
-        today = now.date()
-        
-        # Only run once per day - check if already processed today
-        if self.last_birthday_check == today:
-            return
-        
-        # Only process during hour 0 (midnight to 1 AM window)
-        if now.hour != 0:
-            return
-        
-        # Mark as processed for today
-        self.last_birthday_check = today
+        today_key = now.strftime("%Y-%m-%d")
+        # 29/02 matches only on a real 29/02 (leap years): no wish in non-leap years (owner decision)
         today_str = now.strftime("%d/%m")
-        
-        # Check birthdays for each guild
-        for guild in self.bot.guilds:
-            guild_config = self.config.get_guild_config(guild.id)
-            birthday_channel_ids = guild_config.get_birthday_channel_ids()
 
-            if not birthday_channel_ids:
-                continue  # Skip if no birthday channel configured
-            
-            birthdays = self.load_birthdays(guild.id)
-            
-            # Find birthdays today
-            for user_id, date_str in birthdays.items():
-                if date_str == today_str:
+        # Runs hourly and on startup; the per-guild marker (persisted) makes it once per VN day
+        # and lets a bot that was down at 00:00 catch up.
+        for guild in self.bot.guilds:
+            try:
+                storage = self._get_storage()
+                if storage.load_state(guild.id).get("last_birthday_post_date") == today_key:
+                    continue
+
+                guild_config = self.config.get_guild_config(guild.id)
+                birthday_channel_ids = guild_config.get_birthday_channel_ids()
+                if not birthday_channel_ids:
+                    continue  # Skip if no birthday channel configured
+
+                all_ok = True
+                for user_id, date_str in self.load_birthdays(guild.id).items():
+                    if date_str != today_str:
+                        continue
                     try:
                         member = await self.bot.fetch_user(int(user_id))
                         name = member.display_name if member else f"<@{user_id}>"
                         wish = random.choice(self.config.BIRTHDAY_WISHES).format(name=name)
-                    except Exception as e:
-                        logging.error(f"Failed to build birthday wish in guild {guild.id}: {e}")
+                    except Exception:
+                        logging.exception(f"Failed to build birthday wish in guild {guild.id}")
+                        all_ok = False
                         continue
 
                     # Send the wish to every configured birthday channel.
@@ -100,11 +95,20 @@ class BirthdayFeature(commands.Cog):
                             continue
                         try:
                             await channel.send(wish)
-                        except Exception as e:
-                            logging.error(
-                                f"Failed to send birthday wish in guild {guild.id}, channel {channel_id}: {e}"
+                        except Exception:
+                            logging.exception(
+                                f"Failed to send birthday wish in guild {guild.id}, channel {channel_id}"
                             )
-        
+                            all_ok = False
+
+                # Marker only after the post succeeded; a failure retries next hour
+                if all_ok:
+                    state = storage.load_state(guild.id)  # sync read-modify-write: no await in between
+                    state["last_birthday_post_date"] = today_key
+                    storage.save_state(guild.id, state)
+            except Exception:
+                logging.exception(f"Birthday check failed for guild {guild.id}")
+
         gc.collect()
     
     # ===========================

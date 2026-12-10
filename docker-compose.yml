@@ -1,0 +1,64 @@
+# Limits measured on the target server 2026-12-10, see docs/DEPLOY.md "Giới hạn tài nguyên".
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  bot:
+    image: ghcr.io/dinhichminhhoang/beanie-bot:${BOT_TAG:-latest}
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+    stop_grace_period: 40s
+    init: true
+    logging: *logging
+    mem_limit: ${BOT_MEM_LIMIT:-384m}
+    memswap_limit: ${BOT_MEM_LIMIT:-384m}
+    cpus: ${BOT_CPUS:-1.0}
+    pids_limit: 256
+    # Logs, .heartbeat and last_request_channel.txt are written under /app/data (volume).
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      garage:
+        condition: service_started
+    networks:
+      - beanie
+
+  garage:
+    image: dxflrs/garage:v1.0.1
+    # Not root: with cap_drop ALL root loses DAC_OVERRIDE and cannot open dirs owned by another uid.
+    user: "10001:10001"
+    volumes:
+      - ./garage/meta:/var/lib/garage/meta
+      - ./garage/data:/var/lib/garage/data
+      - ./docker/garage/garage.toml:/etc/garage.toml:ro
+    environment:
+      GARAGE_RPC_SECRET: ${GARAGE_RPC_SECRET}
+      GARAGE_ADMIN_TOKEN: ${GARAGE_ADMIN_TOKEN}
+      GARAGE_METRICS_TOKEN: ${GARAGE_ADMIN_TOKEN}
+    # No published ports: bot reaches http://garage:3900 on the internal network.
+    mem_limit: ${GARAGE_MEM_LIMIT:-128m}
+    memswap_limit: ${GARAGE_MEM_LIMIT:-128m}
+    cpus: ${GARAGE_CPUS:-0.5}
+    pids_limit: 128
+    restart: unless-stopped
+    logging: *logging
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - beanie
+
+networks:
+  beanie:
+    driver: bridge

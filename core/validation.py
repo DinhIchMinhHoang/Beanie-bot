@@ -23,18 +23,16 @@ class Validator:
         if len(message) > max_length:
             return False, f"Message too long (max {max_length} characters)"
         
-        # Check for common injection patterns (SQL, command injection)
+        # Only clear prompt-injection phrases; storage is parameterized so SQL words are ordinary chat.
         dangerous_patterns = [
-            r"'\s*OR\s*'",  # SQL injection
-            r"--\s*$",       # SQL comment
-            r"DROP\s+",      # SQL DROP
-            r"DELETE\s+",    # SQL DELETE
-            r"INSERT\s+",    # SQL INSERT
-            r"UPDATE\s+",    # SQL UPDATE
+            r"(ignore|disregard|forget)\s+(all\s+|any\s+)?(the\s+)?(previous|prior|above|earlier)\s+(instructions?|prompts?|rules)",
+            r"(reveal|show|print|repeat)\s+(me\s+)?(your|the)\s+(system|hidden)\s+(prompt|instructions?)",
+            r"system\s+prompt",
+            r"bỏ\s+qua\s+(mọi\s+|tất\s+cả\s+|các\s+)?(hướng\s+dẫn|chỉ\s+dẫn|lệnh)\s+(trước|ở\s+trên)",
         ]
-        
+
         for pattern in dangerous_patterns:
-            if re.search(pattern, message.upper()):
+            if re.search(pattern, message.lower()):
                 return False, "Invalid message content (potential injection detected)"
         
         return True, ""
