@@ -6,6 +6,7 @@ Handles voice stats, rankings, entrance sounds, and leaderboards
 import asyncio
 import logging
 import gc
+import importlib.metadata
 import os
 import time
 import random
@@ -29,11 +30,19 @@ from core.guild_config import GuildConfig
 from features.economy import get_coin_multiplier
 
 MAX_RESTART_CREDIT = 600  # seconds credited after a restart (downtime beyond this is not credited)
-VOICE_READY_MAX_WAIT = 4.0   # bounded wait for DAVE (E2EE) readiness
-VOICE_SETTLE_DELAY = 0.4     # safety net after ready, before first frame
-VOICE_TAIL_DELAY = 0.6       # let the last frames reach listeners before disconnecting
-# ffmpeg: 0.3 s leading silence, 0.5 s trailing silence (no duration cap)
-VOICE_FFMPEG_OPTIONS = "-af adelay=300:all=1,apad=pad_dur=0.5"
+VOICE_READY_MAX_WAIT = 5.0   # bounded wait for DAVE (E2EE) readiness, per attempt (2 attempts)
+VOICE_POLL_INTERVAL = 0.05
+VOICE_SETTLE_DELAY = 0.15    # safety net after ready, before first frame
+VOICE_TAIL_DELAY = 0.25      # let the last frames reach listeners before disconnecting
+# ffmpeg: 0.2 s leading silence, 0.25 s trailing silence (no duration cap)
+VOICE_FFMPEG_OPTIONS = "-af adelay=200:all=1,apad=pad_dur=0.25"
+
+
+def _davey_version():
+    try:
+        return importlib.metadata.version("davey")
+    except Exception:
+        return "missing"
 
 
 def _rm(path):
@@ -858,7 +867,7 @@ class VoiceTrackingFeature(commands.Cog):
             logging.exception("opus check crashed")
             return
         if loaded:
-            logging.info("Voice: libopus loaded")
+            logging.info("Voice: libopus loaded; davey %s", _davey_version())
         else:
             logging.error("Voice: libopus NOT loaded - voice playback will fail")
 
@@ -871,6 +880,27 @@ class VoiceTrackingFeature(commands.Cog):
         if not version:
             return True, "n/a"
         return bool(getattr(conn, "can_encrypt", False)), version
+
+    async def _wait_dave_ready(self, voice_client, max_wait):
+        """Poll until DAVE-ready (immediately true when DAVE is not in use) or max_wait. Returns (ready, dave)."""
+        ready, dave = self._dave_info(voice_client)
+        t = time.monotonic()
+        while not ready and time.monotonic() - t < max_wait:
+            await asyncio.sleep(VOICE_POLL_INTERVAL)
+            ready, dave = self._dave_info(voice_client)
+        return ready, dave
+
+    @staticmethod
+    def _dave_diag(voice_client):
+        """One-line DAVE state for the not-ready warning (private _connection attrs, all optional)."""
+        conn = getattr(voice_client, "_connection", None)
+        session = getattr(conn, "dave_session", None)
+        sock = getattr(getattr(conn, "ws", None), "socket", None)
+        return (f"dave_diag version={getattr(conn, 'dave_protocol_version', None)} session={session is not None} "
+                f"session_ready={getattr(session, 'ready', None)} "
+                f"pending_transitions={len(getattr(conn, 'dave_pending_transitions', None) or {})} "
+                f"downgraded={getattr(conn, 'dave_downgraded', None)} "
+                f"ws_open={None if sock is None else not getattr(sock, 'closed', True)} davey={_davey_version()}")
 
     async def _play_in_channel(self, voice_channel, path, *, max_wait=None, on_source_error=None):
         """Connect (or reuse), wait for DAVE-ready, play `path` padded (no duration cap), disconnect once playback ended.
@@ -896,10 +926,17 @@ class VoiceTrackingFeature(commands.Cog):
             elif voice_client.channel.id != voice_channel.id:
                 await voice_client.move_to(voice_channel)
             t1 = time.monotonic()
-            ready, dave = self._dave_info(voice_client)
-            while not ready and time.monotonic() - t1 < max_wait:
-                await asyncio.sleep(0.1)
-                ready, dave = self._dave_info(voice_client)
+            attempts = 1
+            ready, dave = await self._wait_dave_ready(voice_client, max_wait)
+            if not ready:  # one recovery: fresh connection = fresh MLS handshake
+                logging.info(f"voice DAVE not ready after {max_wait}s, reconnecting once guild={guild.id}")
+                attempts = 2
+                await voice_client.disconnect()
+                voice_client = await voice_channel.connect()
+                connected_here = True
+                ready, dave = await self._wait_dave_ready(voice_client, max_wait)
+                if not ready:
+                    logging.warning(f"voice DAVE not ready guild={guild.id} {self._dave_diag(voice_client)}")
             t2 = time.monotonic()
             await asyncio.sleep(VOICE_SETTLE_DELAY)
             voice_client.play(source)
@@ -916,7 +953,8 @@ class VoiceTrackingFeature(commands.Cog):
             logging.info(
                 f"voice_play guild={guild.id} channel={voice_channel.id} connect_ms={int((t1 - t0) * 1000)} "
                 f"ready_ms={int((t2 - t1) * 1000)} dave={dave}{'' if ready else '(not-ready)'} "
-                f"bytes={size} duration_ms={int(dur * 1000)}")
+                f"attempts={attempts} bytes={size} duration_ms={int(dur * 1000)} "
+                f"total_ms={int((time.monotonic() - t0) * 1000)}")
             return True
         except Exception:
             logging.exception(f"voice playback failed guild={getattr(guild, 'id', '?')}")

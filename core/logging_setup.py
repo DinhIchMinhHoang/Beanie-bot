@@ -17,7 +17,9 @@ from core.storage import env_int
 
 VN_TZ = pytz.timezone("Asia/Ho_Chi_Minh")
 FORMAT = "%(asctime)s %(levelname)s %(message)s"
-ACTIVE_LOGS = ("beanie.log", "errors.log", "audit.log")
+ACTIVE_LOGS = ("beanie.log", "errors.log", "audit.log", "voice_debug.log")
+VOICE_LOGGERS = ("discord.voice_state", "discord.voice_client", "discord.gateway")  # gateway = voice ws + main ws
+_VOICE_WS_HINTS = ("oice", "DAVE", "MLS", "ip discovery", "detected ip", "secret key", "encryption modes")
 SECRET_ENV_NAMES = (
     "DISCORD_TOKEN", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "RCON_PASSWORD", "SSH_PASSWORD",
     "AZURE_CLIENT_SECRET", "S3_ACCESS_KEY", "S3_SECRET_KEY", "GARAGE_RPC_SECRET", "GARAGE_ADMIN_TOKEN",
@@ -28,6 +30,8 @@ _REDACT_PATTERNS = (
     (re.compile(r"sk-[A-Za-z0-9_-]{16,}"), "***"),  # OpenAI / OpenRouter (sk-or-...) keys
     (re.compile(r"(?i)(password|secret|token)(\s*=\s*)(\"[^\"]*\"|'[^']*'|[^\s\"',;&}]+)"), r"\1\2***"),  # value stops before JSON syntax
     (re.compile(r"(?i)\bBearer\s+[\w.~+/=-]+"), "Bearer ***"),
+    # voice ws frames are dict reprs: 'token': '..', 'secret_key': [..], 'session_id': '..'
+    (re.compile(r"""(?i)(['"](?:token|secret_key|session_id)['"]\s*:\s*)(\[[^\]]*\]|"[^"]*"|'[^']*')"""), r"\1'***'"),
 )
 
 
@@ -63,6 +67,16 @@ class _AuditOnly(logging.Filter):
 
     def filter(self, record):
         return (record.name == AUDIT_LOGGER) == self.want_audit
+
+
+class _VoiceOnly(logging.Filter):
+    """Only the voice loggers; on discord.gateway only voice/DAVE lines (the main gateway DEBUG carries event payloads)."""
+
+    def filter(self, record):
+        if record.name not in VOICE_LOGGERS:
+            return False
+        return (record.name != "discord.gateway" or record.levelno >= logging.INFO
+                or any(h in record.getMessage() for h in _VOICE_WS_HINTS))
 
 
 class DailyFileHandler(logging.handlers.TimedRotatingFileHandler):
@@ -114,7 +128,7 @@ def sweep_logs(log_dir: str, max_bytes: int) -> list:
     return deleted
 
 
-_state = {"listener": None, "handler": None, "level": None, "lock": threading.Lock()}
+_state = {"listener": None, "handler": None, "level": None, "lock": threading.Lock(), "voice_loggers": []}
 
 
 def _install(handlers):
@@ -166,8 +180,22 @@ def setup_logging(base_dir: str, secrets=None, console=True):
         h.addFilter(redact)
         h.after_rollover = sweep
         handlers.append(h)
+    if env_int("VOICE_DEBUG", 1):  # DEBUG for the voice loggers, written ONLY to voice_debug.log
+        vf = _VoiceOnly()
+        h = DailyFileHandler(os.path.join(log_dir, "voice_debug.log"), days)
+        h.setLevel(logging.DEBUG)
+        h.setFormatter(formatter)
+        h.addFilter(vf)
+        h.addFilter(redact)
+        h.after_rollover = sweep
+        handlers.append(h)
+        for name in VOICE_LOGGERS:
+            lg = logging.getLogger(name)
+            lg.setLevel(logging.DEBUG)
+            lg.addFilter(vf)  # drop unwanted records before they reach the queue
+            _state["voice_loggers"].append((lg, vf))
     if console:
-        sh = logging.StreamHandler()
+        sh =logging.StreamHandler()
         sh.setLevel(logging.INFO)
         sh.setFormatter(formatter)
         sh.addFilter(_AuditOnly(False))
@@ -190,6 +218,10 @@ def shutdown_logging():
         logging.getLogger(AUDIT_LOGGER).removeHandler(qh)
         if _state["level"] is not None:
             logging.getLogger().setLevel(_state["level"])
+        for lg, vf in _state["voice_loggers"]:
+            lg.removeFilter(vf)
+            lg.setLevel(logging.NOTSET)
+        _state["voice_loggers"] = []
         listener.stop()  # drains remaining records
         for h in listener.handlers:
             h.close()

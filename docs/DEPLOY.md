@@ -23,6 +23,10 @@ ssh-keygen -lf hostkey.pub        # in ra dạng SHA256:xxxxxxxx...
 ```
 Chép nguyên chuỗi `SHA256:...` vào `MC_SSH_HOST_KEY_FINGERPRINT`. Đổi VM/cài lại OS thì phải lấy lại. Các biến khác: `MC_SERVER_IP`, `MC_RCON_ALLOW` / `MC_RCON_DENY` (danh sách lệnh phân cách bằng dấu phẩy; DENY được cộng vào danh sách chặn mặc định, ALLOW không bao giờ mở lại lệnh bị chặn mặc định như `op`).
 
+## Voice (DAVE / `davey`)
+- `davey` được ghim `==0.1.7` trong `requirements.txt`. discord.py 2.7.1 khai báo `davey>=0.1.0` nên image build mới sẽ lấy `davey 0.2.0`; bản này đổi API (`process_commit`/`process_welcome` không còn cập nhật key, cần `prepare_transition`/`execute_transition`) mà discord.py 2.7.1 chưa gọi, nên bot gửi audio bằng key cũ và không ai nghe thấy (discord.py PR #10548, issue #10557/#10549). Chỉ gỡ ghim khi discord.py hỗ trợ davey 0.2. Kiểm tra: `docker compose exec -T bot pip list | grep -i davey` và dòng `Voice: libopus loaded; davey ...` trong `beanie.log`.
+- `VOICE_DEBUG=1` (mặc định) ghi DEBUG của `discord.voice_state`, `discord.voice_client`, `discord.gateway` (chỉ dòng voice/DAVE/MLS) vào `data/logs/voice_debug.log`, không vào `beanie.log`. Đặt `0` để tắt. Khi chờ DAVE quá hạn, `beanie.log` có dòng WARNING `voice DAVE not ready ... dave_diag ...`.
+
 ## Cập nhật
 ```
 docker compose pull bot

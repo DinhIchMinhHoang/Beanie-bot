@@ -11,3 +11,4 @@ mcstatus==13.0.0
 mcrcon==0.7.0
 gTTS==2.5.4
 minio==7.2.20
+davey==0.1.7

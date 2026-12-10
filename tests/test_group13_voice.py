@@ -90,7 +90,7 @@ def test_waits_for_dave_ready_plays_with_padding_and_cap(tmp_path, monkeypatch, 
     assert ff.call_args.args[0] == str(p)
     assert ff.call_args.kwargs["executable"] == "ffmpeg-x"
     opts = ff.call_args.kwargs["options"]
-    assert "adelay=300" in opts and "apad=pad_dur=0.5" in opts and " -t " not in opts
+    assert "adelay=200" in opts and "apad=pad_dur=0.25" in opts and " -t " not in opts
     line = [r.getMessage() for r in caplog.records if r.getMessage().startswith("voice_play ")]
     assert len(line) == 1
     assert "guild=1 channel=5" in line[0] and "dave=1" in line[0] and "bytes=10" in line[0]

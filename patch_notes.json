@@ -1,23 +1,18 @@
 {
-  "version": "v3.0.1",
-  "title": "🔧 Beanie Bot v3.0.1 — Sửa lỗi âm thanh & phản hồi lệnh",
+  "version": "v3.0.2",
+  "title": "🔊 Beanie Bot v3.0.2 — Sửa lỗi bot nói mà không có tiếng",
   "color": "green",
   "fields": [
     {
-      "name": "🔊 /say và âm thanh vào phòng",
-      "value": "- Sửa lỗi bot nói nhưng không có tiếng (đèn xanh nháy mà im lặng)\n- Thêm một nhịp im lặng ngắn ở đầu và cuối để không bị mất chữ đầu/cuối\n- Nếu vẫn không nghe được, báo admin để xem log",
+      "name": "🔊 Âm thanh trong voice chat",
+      "value": "- Sửa lỗi bot vào voice, đèn xanh nháy nhưng không ai nghe được (/say, nhạc vào phòng)\n- Nguyên nhân: thư viện mã hoá voice của Discord bị cập nhật lệch phiên bản, đã ghim đúng bản\n- Bot vào phòng và phát nhanh hơn, ra khỏi phòng sớm hơn\n- Nếu vẫn không nghe được, báo admin để xem log",
       "inline": false
     },
     {
-      "name": "🎵 Tải âm thanh tuỳ chỉnh",
-      "value": "- Chỉ giới hạn dung lượng dưới 200KB\n- Không còn giới hạn thời lượng\n- File lỗi hoặc không phải audio sẽ bị từ chối rõ ràng",
-      "inline": false
-    },
-    {
-      "name": "⚡ Lệnh phản hồi ổn định hơn",
-      "value": "- Sửa lỗi \"The application did not respond\" ở /birthday, /birthday_channel, /channel và /wipe\n- Danh sách sinh nhật tải nhanh hơn\n- Lỗi bất ngờ giờ có thông báo thân thiện thay vì im lặng\n- Khi bot cập nhật, lệnh có thể không phản hồi trong vài giây",
+      "name": "🛠️ Chẩn đoán",
+      "value": "- Thêm log chi tiết cho voice để tìm lỗi nhanh hơn\n- Lúc cập nhật, bot có thể gián đoạn vài giây",
       "inline": false
     }
   ],
-  "footer": "Beanie Bot v3.0.1 • Cảm ơn mọi người đã báo lỗi ❤️"
+  "footer": "Beanie Bot v3.0.2 • Cảm ơn mọi người đã báo lỗi ❤️"
 }

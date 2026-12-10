@@ -152,6 +152,10 @@ class BeanieTree(discord.app_commands.CommandTree):
     async def interaction_check(self, interaction):
         """Timing probe: how late did this command start relative to Discord's interaction creation."""
         age = interaction_age_ms(interaction)
+        try:
+            interaction.extras["start_age_ms"] = int(age)  # read by on_error: late event vs late defer in the handler
+        except Exception:
+            pass
         if age > SLOW_ACK_MS:
             logging.warning("slow_ack command=%s age_ms=%d", _command_name(interaction), age)
         return True
@@ -163,8 +167,10 @@ class BeanieTree(discord.app_commands.CommandTree):
         original = getattr(error, "original", None)
         if (isinstance(error, discord.app_commands.CommandInvokeError)
                 and isinstance(original, discord.NotFound) and original.code == 10062):
-            logging.warning("ack_timeout command=%s guild=%s user=%s age_ms=%d",
-                            name, guild, user, interaction_age_ms(interaction))
+            extras = getattr(interaction, "extras", None)
+            start = extras.get("start_age_ms") if isinstance(extras, dict) else None
+            logging.warning("ack_timeout command=%s guild=%s user=%s age_ms=%d start_age_ms=%s",
+                            name, guild, user, interaction_age_ms(interaction), start)
             return
         if isinstance(error, discord.app_commands.CheckFailure):  # includes MissingPermissions
             logging.info("check_failed command=%s guild=%s user=%s error=%s", name, guild, user, error)
