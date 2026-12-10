@@ -154,10 +154,13 @@ jobs:
           KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
         run: |
           install -d -m 700 ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          # Secrets set from a Windows shell can carry CR characters: strip them, or ssh silently skips the line.
+          printf '%s\n' "${SSH_KEY//$'\r'/}" > ~/.ssh/id_deploy
           chmod 600 ~/.ssh/id_deploy
-          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf '%s\n' "${KNOWN_HOSTS//$'\r'/}" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
+          # Public info only (host key fingerprint) so a mismatch is diagnosable from the log.
+          ssh-keygen -lf ~/.ssh/known_hosts || echo "::warning::DEPLOY_KNOWN_HOSTS is not a valid known_hosts line"
           cat > ~/.ssh/config <<EOF
           Host $SERVER
             User $SERVER_USER
