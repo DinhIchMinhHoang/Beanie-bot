@@ -1,12 +1,13 @@
-discord.py[voice]
-aiosqlite
+discord.py[voice]==2.7.1
+aiosqlite==0.22.1
 # google-genai removed — replaced by openai SDK (AsyncOpenAI) via OpenCode API
-python-dotenv
-pytz
-openai
-azure-identity
-azure-mgmt-compute
-paramiko
-mcstatus
-mcrcon
-gTTS
+python-dotenv==1.2.2
+pytz==2026.1.post1
+openai==2.26.0
+azure-identity==1.25.2
+azure-mgmt-compute==37.2.0
+paramiko==4.0.0
+mcstatus==13.0.0
+mcrcon==0.7.0
+gTTS==2.5.4
+minio==7.2.20

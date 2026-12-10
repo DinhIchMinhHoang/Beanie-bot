@@ -5,12 +5,14 @@ Tracks total monthly voice time per tracked channel
 
 import asyncio
 import logging
+import math
 import re
 import time
 from datetime import datetime
 from discord.ext import commands, tasks
 from discord import app_commands
 import discord
+from core.storage import marker_period
 
 
 class ChannelTrackingFeature(commands.Cog):
@@ -72,28 +74,52 @@ class ChannelTrackingFeature(commands.Cog):
             occupancy = self._get_channel_occupancy(channel_id_before)
             # Channel just became empty (1→0)
             if occupancy == 0:
-                if channel_id_before in self.channel_occupancy and self.channel_occupancy[channel_id_before]["is_occupied"]:
-                    start_time = self.channel_occupancy[channel_id_before]["occupy_start_time"]
-                    duration = time.time() - start_time
-                    
-                    # Record the uptime
-                    period = self._get_period_key()
-                    storage.add_to_channel_stats(guild_id, channel_id_before, period, duration)
-                    
-                    self.channel_occupancy[channel_id_before]["is_occupied"] = False
+                duration = self._record_occupancy(storage, guild_id, channel_id_before, self._get_period_key())
+                if duration is not None:
                     logging.info(f"Channel {channel_id_before} became empty. Recorded {duration:.0f}s uptime")
-        
+
         # User joined a tracked channel
         if channel_id_after and channel_id_after in tracked_set:
-            occupancy = self._get_channel_occupancy(channel_id_after)
-            # Channel just became occupied (0→1)
-            if occupancy == 1:  # Now has exactly 1 person (this member)
-                if channel_id_after not in self.channel_occupancy:
-                    self.channel_occupancy[channel_id_after] = {}
-                
-                self.channel_occupancy[channel_id_after]["is_occupied"] = True
-                self.channel_occupancy[channel_id_after]["occupy_start_time"] = time.time()
-                logging.info(f"Channel {channel_id_after} became occupied at {self.channel_occupancy[channel_id_after]['occupy_start_time']}")
+            # Occupied but no timer (e.g. bot restarted while people were inside): start one now
+            self._start_timer_if_occupied(channel_id_after)
+
+    def _start_timer_if_occupied(self, channel_id):
+        if self._get_channel_occupancy(channel_id) < 1:
+            return
+        state = self.channel_occupancy.setdefault(channel_id, {})
+        if not state.get("is_occupied"):
+            state["is_occupied"] = True
+            state["occupy_start_time"] = time.time()
+            logging.info(f"Channel {channel_id} became occupied at {state['occupy_start_time']}")
+
+    def _record_occupancy(self, storage, guild_id, channel_id, period, restart=False):
+        """Book in-progress occupancy to `period`. Returns seconds booked, or None if not occupied."""
+        state = self.channel_occupancy.get(channel_id)
+        if not state or not state.get("is_occupied"):
+            return None
+        now = time.time()
+        start_time = state.get("occupy_start_time")
+        duration = now - start_time if start_time else 0.0
+        if duration > 0:
+            storage.add_to_channel_stats(guild_id, channel_id, period, duration)
+        if restart:
+            state["occupy_start_time"] = now
+        else:
+            state["is_occupied"] = False
+        return duration
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        """Resync occupancy for members already inside tracked channels (RAM is lost on restart)."""
+        storage = self._get_storage()
+        if storage is None:
+            return
+        for guild in self.bot.guilds:
+            try:
+                for channel_id in storage.load_tracked_channels(guild.id):
+                    self._start_timer_if_occupied(channel_id)
+            except Exception:
+                logging.exception(f"Occupancy resync failed for guild {guild.id}")
     
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel):
@@ -108,13 +134,14 @@ class ChannelTrackingFeature(commands.Cog):
         if storage is None:
             return
         
-        # Remove from tracking
+        # Record in-progress time first, then remove from tracking
+        self._record_occupancy(storage, guild_id, channel_id, self._get_period_key())
         storage.remove_tracked_channel(guild_id, channel_id)
-        
+
         # Clean up RAM
         if channel_id in self.channel_occupancy:
             del self.channel_occupancy[channel_id]
-        
+
         logging.info(f"Cleaned up tracking for deleted channel {channel_id} in guild {guild_id}")
     
     # --- Background Tasks ---
@@ -163,40 +190,31 @@ class ChannelTrackingFeature(commands.Cog):
                         logging.error(f"Failed to update channel {channel_id}: {e}")
             
             except Exception as e:
-                logging.error(f"Channel name update error for guild {guild_id}: {e}")
+                logging.exception(f"Channel name update error for guild {guild.id}")
     
     @tasks.loop(hours=1)
     async def checkpoint_channel_stats(self):
         """Checkpoint in-progress occupancy to DB (for period boundaries)."""
         await self.bot.wait_until_ready()
-        
-        storage = self._get_storage()
-        if storage is None:
-            return
-        
-        now = time.time()
-        period = self._get_period_key()
-        
-        for guild in self.bot.guilds:
-            try:
-                guild_id = guild.id
-                tracked = storage.load_tracked_channels(guild_id)
-                
-                for channel_id in tracked:
-                    if channel_id in self.channel_occupancy:
-                        occupancy_state = self.channel_occupancy[channel_id]
-                        # If channel is currently occupied, save the in-progress time
-                        if occupancy_state.get("is_occupied"):
-                            start_time = occupancy_state.get("occupy_start_time")
-                            if start_time:
-                                duration = now - start_time
-                                storage.add_to_channel_stats(guild_id, channel_id, period, duration)
-                                # Reset timer for next checkpoint
-                                occupancy_state["occupy_start_time"] = now
-                                logging.info(f"Checkpointed in-progress occupancy for channel {channel_id}: {duration:.0f}s")
-            
-            except Exception as e:
-                logging.error(f"Checkpoint error for guild {guild_id}: {e}")
+        try:
+            storage = self._get_storage()
+            if storage is None:
+                return
+            period = self._get_period_key()
+            for guild in self.bot.guilds:
+                try:
+                    self._checkpoint_guild(storage, guild.id, period)
+                except Exception:
+                    logging.exception(f"Checkpoint error for guild {guild.id}")
+        except Exception:
+            logging.exception("Channel checkpoint loop iteration failed")
+
+    def _checkpoint_guild(self, storage, guild_id, period):
+        """Save in-progress occupancy of a guild's tracked channels under `period`, restart timers."""
+        for channel_id in storage.load_tracked_channels(guild_id):
+            duration = self._record_occupancy(storage, guild_id, channel_id, period, restart=True)
+            if duration is not None:
+                logging.info(f"Checkpointed in-progress occupancy for channel {channel_id}: {duration:.0f}s")
     
     @tasks.loop(minutes=5)
     async def monthly_reset_check(self):
@@ -219,43 +237,44 @@ class ChannelTrackingFeature(commands.Cog):
                 last_reset_month = state.get("last_channel_reset_month")
                 
                 if last_reset_month is None:
-                    state["last_channel_reset_month"] = current_month
-                    storage.save_state(guild_id, state)
+                    storage.set_guild_state(guild_id, "last_channel_reset_year", now.year)
+                    storage.set_guild_state(guild_id, "last_channel_reset_month", current_month)
                     continue
-                
-                if last_reset_month == current_month:
+
+                # Compare (year, month): a month-only marker skips the reset after exactly 12 months down
+                marker_year, marker_month = marker_period(
+                    last_reset_month, state.get("last_channel_reset_year"), now.year, current_month)
+                if (marker_year, marker_month) >= (now.year, current_month):
                     continue
                 
                 # Monthly reset triggered
                 logging.info(f"Channel monthly reset for guild {guild_id}, month {current_month}")
                 
-                # 1. Checkpoint first
-                await self.checkpoint_channel_stats()
-                
+                # Archive the marker's month (where the data really is), also when months were missed
+                prev_period = f"{marker_year}-{marker_month:02d}"
+
+                # 1. Checkpoint in-progress occupancy under the OLD period, before it is archived
+                self._checkpoint_guild(storage, guild_id, prev_period)
+
                 # 2. Get tracked channels and archive their stats
                 tracked = storage.load_tracked_channels(guild_id)
-                prev_period = f"{now.year}-{str(now.month - 1).zfill(2)}" if now.month > 1 else f"{now.year - 1}-12"
-                
+
                 for channel_id in tracked:
                     total_seconds = storage.load_channel_voice_stats(guild_id, channel_id, prev_period)
                     if total_seconds > 0:
-                        storage.archive_channel_stats(
-                            guild_id, now.year if now.month > 1 else now.year - 1,
-                            now.month - 1 if now.month > 1 else 12,
-                            channel_id, total_seconds
-                        )
-                
+                        storage.archive_channel_stats(guild_id, marker_year, marker_month, channel_id, total_seconds)
+
                 # 3. Reset current stats
                 storage.reset_channel_stats_for_period(guild_id, prev_period)
-                
-                # 4. Update state
-                state["last_channel_reset_month"] = current_month
-                storage.save_state(guild_id, state)
+
+                # 4. Update state (re-running after a crash here is harmless: the period is already empty)
+                storage.set_guild_state(guild_id, "last_channel_reset_year", now.year)
+                storage.set_guild_state(guild_id, "last_channel_reset_month", current_month)
                 
                 logging.info(f"Channel stats reset for guild {guild_id}")
             
             except Exception as e:
-                logging.error(f"Monthly reset error for guild {guild_id}: {e}")
+                logging.exception(f"Monthly reset error for guild {guild.id}")
     
     # --- Commands ---
     
@@ -279,7 +298,8 @@ class ChannelTrackingFeature(commands.Cog):
         
         # Verify channel exists and is voice
         channel = self.bot.get_channel(ch_id)
-        if not channel or not isinstance(channel, discord.VoiceChannel):
+        if (not channel or not isinstance(channel, discord.VoiceChannel)
+                or channel.guild.id != guild_id):
             await interaction.response.send_message("❌ Channel not found or not a voice channel", ephemeral=True)
             return
         
@@ -323,9 +343,10 @@ class ChannelTrackingFeature(commands.Cog):
         channel = self.bot.get_channel(ch_id)
         ch_name = channel.name if channel else f"Channel {ch_id}"
         
-        # Remove from tracking
+        # Record in-progress time first, then remove from tracking
+        self._record_occupancy(storage, guild_id, ch_id, self._get_period_key())
         storage.remove_tracked_channel(guild_id, ch_id)
-        
+
         # Clean up RAM
         if ch_id in self.channel_occupancy:
             del self.channel_occupancy[ch_id]
@@ -355,10 +376,12 @@ class ChannelTrackingFeature(commands.Cog):
             color=discord.Color.blue()
         )
         
-        for ch_id in tracked:
+        # Discord embeds allow at most 25 fields
+        shown = tracked[:25]
+        for ch_id in shown:
             channel = self.bot.get_channel(ch_id)
             ch_name = channel.name if channel else f"Channel {ch_id}"
-            
+
             total_seconds = storage.load_all_time_channel_stats(guild_id, ch_id)
             hours = int(total_seconds / 3600)
             minutes = int((total_seconds % 3600) / 60)
@@ -370,7 +393,8 @@ class ChannelTrackingFeature(commands.Cog):
             )
         
         now = datetime.now(self.config.VIETNAM_TZ)
-        embed.set_footer(text=f"Updated at {now.strftime('%d/%m/%Y %H:%M')} (Vietnam Time)")
+        note = f" | showing 25 of {len(tracked)}" if len(tracked) > 25 else ""
+        embed.set_footer(text=f"Updated at {now.strftime('%d/%m/%Y %H:%M')} (Vietnam Time){note}")
         
         await interaction.response.send_message(embed=embed, ephemeral=True)
     
@@ -392,8 +416,8 @@ class ChannelTrackingFeature(commands.Cog):
             await interaction.response.send_message("❌ Invalid channel ID", ephemeral=True)
             return
         
-        if hours < 0:
-            await interaction.response.send_message("❌ Hours cannot be negative", ephemeral=True)
+        if not math.isfinite(hours) or hours < 0:
+            await interaction.response.send_message("❌ Hours must be a non-negative finite number", ephemeral=True)
             return
         
         guild_id = interaction.guild_id

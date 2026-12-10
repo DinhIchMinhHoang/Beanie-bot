@@ -7,7 +7,8 @@ import os
 from dotenv import load_dotenv
 import pytz
 from core.guild_config import GuildConfigManager
-from core.storage import get_storage, resolve_base_dir
+from core.storage import get_storage, resolve_base_dir, env_int
+from core.llm_chain import parse_models
 
 
 # Load environment variables
@@ -26,7 +27,7 @@ class BotConfig:
     
     # Discord Configuration
     DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
-    GUILD_ID = int(os.getenv("GUILD_ID") or 0)
+    GUILD_ID = env_int("GUILD_ID", 0)
     
     # External API Keys
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
@@ -39,7 +40,15 @@ class BotConfig:
     WARNING_THRESHOLD = 294
     COOLDOWN_MINUTES = 60
     CHUNK_SIZE = 1900
-    
+    AI_TIMEOUT_SECONDS = env_int("AI_TIMEOUT_SECONDS", 45)
+    AI_MAX_TOOL_ROUNDS = env_int("AI_MAX_TOOL_ROUNDS", 4)
+    OPENROUTER_MODELS = parse_models(os.getenv("OPENROUTER_MODELS"), os.getenv("OPENROUTER_MODEL"))
+    AI_MAX_TOKENS = env_int("AI_MAX_TOKENS", 400)
+    AI_PAID_DAILY_LIMIT = env_int("AI_PAID_DAILY_LIMIT", 300)
+    AI_FREE_COOLDOWN_BASE_SECONDS = env_int("AI_FREE_COOLDOWN_BASE_SECONDS", 600)
+    AI_COOLDOWN_MAX_SECONDS = env_int("AI_COOLDOWN_MAX_SECONDS", 3600)
+    AI_RETRIES_PER_MODEL = env_int("AI_RETRIES_PER_MODEL", 2)
+
     # Azure Configuration
     AZURE_SUBSCRIPTION_ID = os.getenv("AZURE_SUBSCRIPTION_ID")
     AZURE_RESOURCE_GROUP = os.getenv("AZURE_RESOURCE_GROUP")
@@ -55,21 +64,48 @@ class BotConfig:
     
     # Minecraft Configuration
     MC_SERVER_IP = os.getenv("MC_SERVER_IP")
-    SHUTDOWN_MAX_WAIT = int(os.getenv("SHUTDOWN_MAX_WAIT", "300"))
-    SHUTDOWN_POLL_INTERVAL = int(os.getenv("SHUTDOWN_POLL_INTERVAL", "3"))
-    MANUAL_GRACE_MINUTES = int(os.getenv("MANUAL_GRACE_MINUTES", "10"))
+    SHUTDOWN_MAX_WAIT = env_int("SHUTDOWN_MAX_WAIT", 300)
+    SHUTDOWN_POLL_INTERVAL = env_int("SHUTDOWN_POLL_INTERVAL", 3)
+    MANUAL_GRACE_MINUTES = env_int("MANUAL_GRACE_MINUTES", 10)
     
+    # SSH host key (sha256 fingerprint, e.g. "SHA256:abc..." or base64); required for SSH features
+    MC_SSH_HOST_KEY_FINGERPRINT = os.getenv("MC_SSH_HOST_KEY_FINGERPRINT")
+    # RCON command policy overrides (comma separated; replace defaults in core/mc_policy.py)
+    MC_RCON_ALLOW = os.getenv("MC_RCON_ALLOW")
+    MC_RCON_DENY = os.getenv("MC_RCON_DENY")
+
     # RCON Configuration
     RCON_ENABLED = os.getenv("RCON_ENABLED", "false").lower() in ("1", "true", "yes")
     RCON_HOST = os.getenv("RCON_HOST") or MC_SERVER_IP
-    RCON_PORT = int(os.getenv("RCON_PORT", "25575"))
+    RCON_PORT = env_int("RCON_PORT", 25575)
     RCON_PASSWORD = os.getenv("RCON_PASSWORD")
     
     # Auto-shutdown Configuration
-    AUTO_SHUTDOWN_CHANNEL_ID = int(os.getenv("AUTO_SHUTDOWN_CHANNEL_ID") or 0)
-    MAX_EMPTY_CHECKS = int(os.getenv("MAX_EMPTY_CHECKS", "3"))
-    LAST_REQUEST_CHANNEL_FILE = "last_request_channel.txt"
+    AUTO_SHUTDOWN_CHANNEL_ID = env_int("AUTO_SHUTDOWN_CHANNEL_ID", 0)
+    MAX_EMPTY_CHECKS = env_int("MAX_EMPTY_CHECKS", 3)
+    # Runtime files live in the data volume (<base>/data), same base dir as the SQLite file
+    LAST_REQUEST_CHANNEL_FILE = os.path.join(resolve_base_dir(), "data", "last_request_channel.txt")
+    HEARTBEAT_FILE = os.path.join(resolve_base_dir(), "data", ".heartbeat")
+
+    # Logging / storage (read by core.logging_setup and core.storage via env too)
+    LOG_RETENTION_DAYS = env_int("LOG_RETENTION_DAYS", 14)
+    AUDIT_RETENTION_DAYS = env_int("AUDIT_RETENTION_DAYS", 90)
+    LOG_MAX_MB = env_int("LOG_MAX_MB", 200)
+    STORAGE_CALL_TIMEOUT = env_int("STORAGE_CALL_TIMEOUT", 30)
     
+    # Object storage (S3-compatible, Garage). Empty S3_ENDPOINT = disabled, local disk only.
+    S3_ENDPOINT = os.getenv("S3_ENDPOINT", "")
+    S3_BUCKET = os.getenv("S3_BUCKET") or "beanie"
+    S3_ACCESS_KEY = os.getenv("S3_ACCESS_KEY", "")
+    S3_SECRET_KEY = os.getenv("S3_SECRET_KEY", "")
+    S3_REGION = os.getenv("S3_REGION") or "garage"
+    S3_SECURE = (os.getenv("S3_SECURE", "").lower() in ("1", "true", "yes")
+                 if os.getenv("S3_SECURE") else S3_ENDPOINT.lower().startswith("https://"))
+    S3_TIMEOUT = env_int("S3_TIMEOUT", 10)
+    BACKUP_ENABLED = os.getenv("BACKUP_ENABLED", "true").lower() in ("1", "true", "yes")
+    BACKUP_HOUR_VN = env_int("BACKUP_HOUR_VN", 4)
+    BACKUP_KEEP = env_int("BACKUP_KEEP", 14)
+
     # Discord Channel IDs
     BIRTHDAY_CHANNEL_ID = 1054049999475965972  # Voice chat text channel
     RANK_CATEGORY_ID = 1472493127934677185  # Category where rank channels will be created
@@ -118,6 +154,13 @@ class BotConfig:
             cls._storage = get_storage(resolve_base_dir())
         return cls._storage
     
+    @classmethod
+    def close_storage(cls):
+        """Close the shared storage if it was opened (idempotent)."""
+        storage, cls._storage = cls._storage, None
+        if storage is not None:
+            storage.close()
+
     @classmethod
     def ensure_guild_setup(cls, guild_id: int):
         """Ensure guild directory and config exist."""

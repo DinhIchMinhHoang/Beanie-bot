@@ -20,16 +20,32 @@ def admin_only():
             pass
     """
     async def predicate(interaction: discord.Interaction) -> bool:
-        if not interaction.user.guild_permissions.administrator:
-            await interaction.response.send_message(
-                "❌ This command requires Administrator permission.",
-                ephemeral=True
-            )
+        if interaction.guild is None:
+            await _deny(interaction, "❌ Lệnh này chỉ dùng được trong server (không dùng trong DM).")
+            return False
+        if not _is_admin(interaction):
+            await _deny(interaction, "❌ This command requires Administrator permission.")
             logging.warning(f"Permission denied for {interaction.user} ({interaction.user.id}) on command")
             return False
         return True
-    
+
     return app_commands.check(predicate)
+
+
+def _is_admin(interaction: discord.Interaction) -> bool:
+    """DM-safe: user without guild_permissions (plain User) is not admin."""
+    perms = getattr(interaction.user, "guild_permissions", None)
+    return bool(perms is not None and perms.administrator)
+
+
+async def _deny(interaction: discord.Interaction, message: str):
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+    except Exception:
+        logging.warning("Could not send permission-denied message", exc_info=True)
 
 
 def guild_admin_or_self(target_user_param: str = "user"):
@@ -41,22 +57,20 @@ def guild_admin_or_self(target_user_param: str = "user"):
         target_user_param: Name of the user parameter in the command
     """
     async def predicate(interaction: discord.Interaction) -> bool:
-        is_admin = interaction.user.guild_permissions.administrator
-        
-        if is_admin:
+        if _is_admin(interaction):
             return True
-        
-        # Non-admin can only target themselves
-        target_user = interaction.namespace.user if hasattr(interaction.namespace, target_user_param) else None
-        
-        if target_user and target_user.id != interaction.user.id:
-            await interaction.response.send_message(
+
+        # Non-admin can only target themselves (read the configured param; fail closed)
+        target_user = getattr(interaction.namespace, target_user_param, None)
+
+        if target_user is not None and getattr(target_user, "id", None) != interaction.user.id:
+            await _deny(
+                interaction,
                 "❌ You can only perform actions on yourself. Use the command without specifying a user.",
-                ephemeral=True
             )
             logging.warning(f"Permission denied for {interaction.user}: attempted to modify other user")
             return False
-        
+
         return True
     
     return app_commands.check(predicate)
@@ -79,7 +93,8 @@ def is_guild_owner():
 def has_role(role_id: int):
     """Decorator for commands requiring a specific role."""
     async def predicate(interaction: discord.Interaction) -> bool:
-        if not isinstance(interaction.user, discord.Member):
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            await _deny(interaction, "❌ Lệnh này chỉ dùng được trong server.")
             return False
         
         if not any(role.id == role_id for role in interaction.user.roles):

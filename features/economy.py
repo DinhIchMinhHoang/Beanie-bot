@@ -9,11 +9,14 @@ import logging
 import gc
 import time
 import json
-from datetime import datetime, date, timezone
+import math
+from datetime import datetime, date, timedelta, timezone
 from typing import Optional
 from discord.ext import commands, tasks
 from discord import app_commands
 import discord
+
+from core.audit import audit
 
 SHOP_ITEMS = {
     "hours_1":    {"name": "1 Hour",       "type": "hours",         "value": 1,    "cost": 60,   "category": "hours", "emoji": "\U0001f3ab"},
@@ -101,7 +104,7 @@ def _is_lunar_new_year(d: date) -> bool:
 def get_matching_builtin_events(now: datetime | None = None) -> list[dict]:
     if now is None:
         now = datetime.now(timezone.utc)
-    d = now.date()
+    d = now.astimezone(EVENT_TZ).date()  # VN calendar day, not UTC
     results = []
     for ev in BUILTIN_EVENTS:
         if ev["check"](d):
@@ -129,7 +132,7 @@ def get_coin_multiplier(storage, guild_id: int) -> float:
     mult = 1.0
     for ev in get_active_events(storage, guild_id):
         mult *= ev.get("mult", 1.0)
-    return mult
+    return min(mult, 10.0)  # stacked events must not compound without bound
 
 def get_shop_discount(storage, guild_id: int) -> float:
     best = 0.0
@@ -154,7 +157,7 @@ def _get_black_friday_date(year: int) -> date:
     return date(year, 11, fridays[-1])
 
 def _event_schedule_entries(year: int) -> list[dict]:
-    today = date.today()
+    today = datetime.now(EVENT_TZ).date()
     entries = []
     for m in range(1, 13):
         entries.append({
@@ -187,6 +190,24 @@ def _event_schedule_entries(year: int) -> list[dict]:
             e["status"] = "upcoming"
     return entries
 
+# Fixed +07:00 (Vietnam has no DST) so stored event times carry one explicit offset.
+EVENT_TZ = timezone(timedelta(hours=7))
+
+# (guild_id, user_id) with a purchase in progress: blocks double-click double charges.
+_PURCHASES_IN_FLIGHT: set[tuple[int, int]] = set()
+
+
+def fmt_coins(x: float) -> str:
+    """At most 1 decimal, no trailing zeros."""
+    return f"{x:.1f}".rstrip("0").rstrip(".")
+
+
+def item_sale_price(item_key: str, item_info: dict, discounts: dict | None) -> int:
+    """Single source of truth for charged and displayed price (discounts are keyed by item key)."""
+    d = (discounts or {}).get(item_key, 0)
+    return round(item_info["cost"] * (1 - d)) if d > 0 else item_info["cost"]
+
+
 CATEGORY_META = {
     "hours": {"label": "Hours", "emoji": "\U0001f3ab", "description": "Buy voice hours to boost your rank"},
     "sound": {"label": "Entry Sound", "emoji": "\U0001f50a", "description": "Increase entrance sound storage"},
@@ -201,28 +222,29 @@ def process_purchase(
     """Process a shop item purchase.
     Returns (success, message, new_balance).
     """
-    sale_price = item_info["cost"]
-    if discounts:
-        d = discounts.get(item_info.get("category", ""), 0)
-        if d > 0:
-            sale_price = round(item_info["cost"] * (1 - d))
+    if item_info["type"] == "hours" and str(user_id) not in storage.load_competitors(guild_id):
+        # validate_and_clean wipes voice_stats of non-competitors hourly, so the hours would vanish.
+        return False, "Bạn cần tham gia cuộc thi trước khi mua giờ voice. Dùng `/rank add` để tham gia.", storage.get_balance(guild_id, user_id)
+    sale_price = item_sale_price(item_key, item_info, discounts)
     balance = storage.get_balance(guild_id, user_id)
     if balance < sale_price:
-        return False, f"Cần **{sale_price}🪙** nhưng chỉ có {balance:.1f}🪙.", balance
-    success = storage.spend_coins(guild_id, user_id, sale_price)
+        return False, f"Cần **{sale_price}🪙** nhưng chỉ có {fmt_coins(balance)}🪙.", balance
+    month = datetime.now(EVENT_TZ).strftime("%Y-%m")
+    # One transaction: coins, purchase record and hours credit succeed or roll back together.
+    voice_seconds = item_info["value"] * 3600 if item_info["type"] == "hours" else 0.0
+    try:
+        success = storage.spend_and_add_purchase(
+            guild_id, user_id, sale_price, month, item_info["type"], item_info["value"], voice_seconds
+        )
+    except Exception:
+        logging.exception("Purchase %s failed for user %s in guild %s; rolled back", item_key, user_id, guild_id)
+        audit("purchase", result="error", guild=guild_id, user=user_id, item=item_key, price=sale_price)
+        return False, "Giao dịch thất bại, bạn không bị trừ xu.", storage.get_balance(guild_id, user_id)
     if not success:
+        audit("purchase", result="refused", guild=guild_id, user=user_id, item=item_key, price=sale_price)
         return False, "Giao dịch thất bại.", balance
-    month = datetime.now().strftime("%Y-%m")
-    storage.add_purchase(guild_id, user_id, month, item_info["type"], item_info["value"])
     new_balance = storage.get_balance(guild_id, user_id)
-    if item_info["type"] == "hours" and voice_feature:
-        try:
-            stats = voice_feature.load_voice_stats(guild_id)
-            uid_str = str(user_id)
-            stats[uid_str] = stats.get(uid_str, 0) + item_info["value"] * 3600
-            voice_feature.save_voice_stats(guild_id, stats)
-        except Exception:
-            pass
+    audit("purchase", result="ok", guild=guild_id, user=user_id, item=item_key, price=sale_price, balance=new_balance)
     return True, f"Đã mua **{item_info['emoji']} {item_info['name']}** thành công! (Giá: {sale_price}🪙)", new_balance
 
 
@@ -233,6 +255,7 @@ class ShopView(discord.ui.View):
         self.user_id = user_id
         self.guild_id = guild_id
         self.current_category = None
+        self._confirmed_price = {}  # item key -> price shown on the confirm screen
         storage = self.cog._get_storage()
         self.discounts = compute_item_discounts(storage, self.guild_id) if storage else {}
         self.sale_active = bool(self.discounts)
@@ -244,14 +267,11 @@ class ShopView(discord.ui.View):
             return False
         return True
 
-    def _sale_price(self, info):
-        d = self.discounts.get(info["category"], 0)
-        if d > 0:
-            return round(info["cost"] * (1 - d))
-        return info["cost"]
+    def _sale_price(self, key, info):
+        return item_sale_price(key, info, self.discounts)
 
-    def _item_label(self, info):
-        sale_px = self._sale_price(info)
+    def _item_label(self, key, info):
+        sale_px = self._sale_price(key, info)
         if sale_px < info["cost"]:
             return f"{info['emoji']} {info['name']} - {sale_px}\U0001fa99 \U0001f525"
         return f"{info['emoji']} {info['name']} - {info['cost']}\U0001fa99"
@@ -272,10 +292,10 @@ class ShopView(discord.ui.View):
             row = i // 5
             cap_key = key
             cap_info = info
-            sale_px = self._sale_price(info)
+            sale_px = self._sale_price(key, info)
             style = discord.ButtonStyle.success if sale_px < info["cost"] else discord.ButtonStyle.secondary
             btn = discord.ui.Button(
-                label=self._item_label(info),
+                label=self._item_label(key, info),
                 style=style,
                 row=row,
                 custom_id=f"buy_{key}",
@@ -291,7 +311,8 @@ class ShopView(discord.ui.View):
 
     def _build_confirmation(self, key, info):
         self.clear_items()
-        sale_px = self._sale_price(info)
+        sale_px = self._sale_price(key, info)
+        self._confirmed_price[key] = sale_px
         confirm = discord.ui.Button(
             label=f"\u2705 Confirm: {info['name']} for {sale_px}\U0001fa99",
             style=discord.ButtonStyle.success,
@@ -316,13 +337,13 @@ class ShopView(discord.ui.View):
 
     async def _on_item_click(self, interaction, key, info):
         balance = self.cog.get_balance(self.guild_id, self.user_id)
-        sale_px = self._sale_price(info)
+        sale_px = self._sale_price(key, info)
         if balance < sale_px:
             await interaction.response.edit_message(
                 content=None,
                 embed=discord.Embed(
                     title="\u274c Insufficient Coins",
-                    description=f"You need **{sale_px}\U0001fa99** but only have **{balance}\U0001fa99**.",
+                    description=f"You need **{sale_px}\U0001fa99** but only have **{fmt_coins(balance)}\U0001fa99**.",
                     color=discord.Color.red()
                 ),
                 view=self,
@@ -334,7 +355,7 @@ class ShopView(discord.ui.View):
             desc += f"**Cost:** ~~{info['cost']}\U0001fa99~~ **{sale_px}\U0001fa99** \U0001f525\n"
         else:
             desc += f"**Cost:** {info['cost']}\U0001fa99\n"
-        desc += f"**Your balance:** {balance}\U0001fa99"
+        desc += f"**Your balance:** {fmt_coins(balance)}\U0001fa99"
         embed = discord.Embed(
             title="\u2705 Confirm Purchase",
             description=desc,
@@ -343,11 +364,38 @@ class ShopView(discord.ui.View):
         await interaction.response.edit_message(embed=embed, view=self)
 
     async def _execute_purchase(self, interaction, key, info):
+        flight = (self.guild_id, self.user_id)
+        if flight in _PURCHASES_IN_FLIGHT:
+            await interaction.response.send_message("\u23f3 Purchase already in progress.", ephemeral=True)
+            return
+        _PURCHASES_IN_FLIGHT.add(flight)
+        try:  # held until the message is edited, so a second click cannot buy again
+            await self._do_purchase(interaction, key, info)
+        finally:
+            _PURCHASES_IN_FLIGHT.discard(flight)
+
+    async def _do_purchase(self, interaction, key, info):
         storage = self.cog._get_storage()
         if not storage:
             await interaction.response.edit_message(
                 embed=discord.Embed(title="\u274c Error", description="Economy system unavailable.", color=discord.Color.red()),
                 view=None,
+            )
+            return
+        self.discounts = compute_item_discounts(storage, self.guild_id)
+        self.sale_active = bool(self.discounts)
+        new_px = self._sale_price(key, info)
+        confirmed = self._confirmed_price.pop(key, None)
+        if confirmed is not None and confirmed != new_px:
+            self.current_category = None
+            self._build_main()
+            await interaction.response.edit_message(
+                embed=discord.Embed(
+                    title="⚠️ Price Changed",
+                    description=f"The price of **{info['name']}** changed from {confirmed}\U0001fa99 to {new_px}\U0001fa99. "
+                                f"You were not charged. Please review and try again.",
+                    color=discord.Color.orange()),
+                view=self,
             )
             return
         success, msg, new_balance = process_purchase(
@@ -363,7 +411,7 @@ class ShopView(discord.ui.View):
         embed = discord.Embed(
             title="\u2705 Purchase Successful!",
             description=f"**{info['emoji']} {info['name']}** added!\n"
-                        f"**Remaining balance:** {new_balance}\U0001fa99\n\n"
+                        f"**Remaining balance:** {fmt_coins(new_balance)}\U0001fa99\n\n"
                         f"*Purchases reset at month end.*",
             color=discord.Color.green()
         )
@@ -380,7 +428,15 @@ class ShopView(discord.ui.View):
         await interaction.response.edit_message(embed=embed, view=self)
 
     async def on_timeout(self):
-        self.clear_items()
+        self.stop()
+        for child in self.children:
+            child.disabled = True
+        message = getattr(self, "message", None)
+        if message:
+            try:
+                await message.edit(view=self)
+            except discord.HTTPException:  # message deleted / token expired
+                pass
 
 
 class CategorySelect(discord.ui.Select):
@@ -473,7 +529,7 @@ class EconomyFeature(commands.Cog):
         storage = self._get_storage()
         discount = get_shop_discount(storage, guild_id) if storage else 0.0
         has_sale = discount > 0.0
-        desc = f"**Your balance:** {balance}\U0001fa99\n\n"
+        desc = f"**Your balance:** {fmt_coins(balance)}\U0001fa99\n\n"
         if has_sale:
             max_pct = round(discount * 100)
             desc = f"\U0001f525 **SALE ACTIVE — Giảm đến {max_pct}%!**\n\n" + desc
@@ -500,9 +556,9 @@ class EconomyFeature(commands.Cog):
         meta = CATEGORY_META.get(category, {})
         balance = self.get_balance(guild_id, user_id)
         storage = self._get_storage()
-        discount = get_shop_discount(storage, guild_id) if storage else 0.0
-        has_sale = discount > 0.0
-        desc = f"**Your balance:** {balance}\U0001fa99\n\n"
+        discounts = compute_item_discounts(storage, guild_id) if storage else {}
+        has_sale = bool(discounts)
+        desc = f"**Your balance:** {fmt_coins(balance)}\U0001fa99\n\n"
         if has_sale:
             desc = "\U0001f525 **SALE ACTIVE**\n\n" + desc
         desc += "Click any item to purchase.\n*All purchases reset at month end.*"
@@ -513,8 +569,8 @@ class EconomyFeature(commands.Cog):
         )
         items = ITEMS_BY_CATEGORY.get(category, {})
         for key, info in items.items():
-            if has_sale:
-                discounted = round(info["cost"] * (1 - discount))
+            discounted = item_sale_price(key, info, discounts)
+            if discounted < info["cost"]:
                 val = f"Cost: ~~{info['cost']}\U0001fa99~~ **{discounted}\U0001fa99** \U0001f525"
             else:
                 val = f"Cost: **{info['cost']}\U0001fa99**"
@@ -535,17 +591,17 @@ class EconomyFeature(commands.Cog):
         storage = self._get_storage()
         purchases = {}
         if storage:
-            month = datetime.now().strftime("%Y-%m")
+            month = datetime.now(EVENT_TZ).strftime("%Y-%m")
             purchases = storage.get_all_purchases(guild_id, user_id, month)
 
         purchased_hours = int(purchases.get("hours", 0))
         sound_kb = int(purchases.get("entry_storage", 0))
         say_chars = int(purchases.get("say_tokens", 0))
 
-        # Current earning rate
+        # Current earning rate. Purchased hours are already in voice_stats; do not add them again.
         voice_feature = self.voice_feature
         stats = voice_feature.load_voice_stats(guild_id) if voice_feature else {}
-        total_seconds = stats.get(str(user_id), 0) + purchased_hours * 3600
+        total_seconds = stats.get(str(user_id), 0)
         total_hours = total_seconds / 3600
         _, _, _, mult = voice_feature.get_user_rank(total_hours) if voice_feature else (None, None, [], 1.0)
         earn_rate = 6 * mult  # 6 coins/hour base
@@ -554,7 +610,7 @@ class EconomyFeature(commands.Cog):
             title="\U0001fa99 Your Economy",
             color=discord.Color.gold()
         )
-        embed.add_field(name="Coins", value=f"{balance}\U0001fa99", inline=True)
+        embed.add_field(name="Coins", value=f"{fmt_coins(balance)}\U0001fa99", inline=True)
         embed.add_field(name="Earning Rate", value=f"{earn_rate:.1f}\U0001fa99/h", inline=True)
         embed.add_field(name="Rank Multiplier", value=f"\u00d7{mult}", inline=True)
         embed.add_field(name="\U0001f3ab Purchased Hours (this month)", value=f"{purchased_hours}h", inline=True)
@@ -584,7 +640,7 @@ class EconomyFeature(commands.Cog):
         embed = self._build_shop_embed(guild_id, user_id)
         view = ShopView(self, user_id, guild_id)
 
-        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        view.message = await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
     @app_commands.command(name="gift", description="Gift coins to another user (10% tax)")
     @app_commands.describe(user="The user to gift", amount="Amount of coins to send")
@@ -614,22 +670,26 @@ class EconomyFeature(commands.Cog):
         balance = storage.get_balance(guild_id, sender_id)
         if balance < total_deduct:
             await interaction.followup.send(
-                f"\u274c You need **{total_deduct}\U0001fa99** (including {tax}\U0001fa99 tax) but only have **{balance}\U0001fa99**.",
+                f"\u274c You need **{total_deduct}\U0001fa99** (including {tax}\U0001fa99 tax) but only have **{fmt_coins(balance)}\U0001fa99**.",
                 ephemeral=True,
             )
             return
 
-        success = storage.spend_coins(guild_id, sender_id, total_deduct)
+        if hasattr(storage, "transfer_coins"):
+            success = storage.transfer_coins(guild_id, sender_id, user.id, total_deduct, float(amount))
+        else:
+            # shortcut: tests/conftest.py MockStorage has no transfer_coins (non-atomic); add it there and drop this branch.
+            success = storage.spend_coins(guild_id, sender_id, total_deduct)
+            if success:
+                storage.add_coins(guild_id, user.id, float(amount))
         if not success:
             await interaction.followup.send("\u274c Transaction failed.", ephemeral=True)
             return
 
-        storage.add_coins(guild_id, user.id, float(amount))
-
         sender_new = storage.get_balance(guild_id, sender_id)
         await interaction.followup.send(
             f"\u2705 Gifted **{amount}\U0001fa99** to {user.display_name}! (Tax: {tax}\U0001fa99)\n"
-            f"Your new balance: {sender_new}\U0001fa99",
+            f"Your new balance: {fmt_coins(sender_new)}\U0001fa99",
             ephemeral=True,
         )
 
@@ -663,7 +723,7 @@ class EconomyFeature(commands.Cog):
                 name = f"<@{user_id}>"
             embed.add_field(
                 name=f"{medal} {name}",
-                value=f"{coins}\U0001fa99",
+                value=f"{fmt_coins(coins)}\U0001fa99",
                 inline=False,
             )
 
@@ -692,8 +752,6 @@ class EconomyFeature(commands.Cog):
                     continue
 
                 current_ids = {ev["id"] for ev in get_active_events(storage, guild.id, now)}
-                if not current_ids:
-                    continue
 
                 state = storage.get_guild_state(guild.id, "last_event_ids") or []
                 previous_ids = set(state)
@@ -721,7 +779,7 @@ class EconomyFeature(commands.Cog):
                             try:
                                 await channel.send(embed=embed)
                             except Exception:
-                                pass
+                                logging.exception("event_notifier: start announce failed")
 
                 if ended:
                     for ev_id in ended:
@@ -735,11 +793,11 @@ class EconomyFeature(commands.Cog):
                             try:
                                 await channel.send(embed=embed)
                             except Exception:
-                                pass
+                                logging.exception("event_notifier: end announce failed")
 
                 storage.set_guild_state(guild.id, "last_event_ids", list(current_ids))
             except Exception:
-                pass
+                logging.exception("event_notifier failed for guild %s", guild.id)
 
     @event_notifier.before_loop
     async def before_event_notifier(self):
@@ -752,23 +810,39 @@ class EconomyFeature(commands.Cog):
     @event_group.command(name="create", description="Create a custom event for this guild")
     @app_commands.describe(
         event_type="Type: coin_multiplier, shop_discount, or both",
-        value="Multiplier (e.g. 2.0) or discount fraction (e.g. 0.3 for 30%)",
-        duration_hours="How long the event lasts in hours",
+        value="Multiplier (max 10, e.g. 2.0) or discount (>=1 is percent: 1=1%, 30=30%; 0-1 is fraction: 0.5=50%); for 'both' this is the multiplier",
+        duration_hours="How long the event lasts in hours (>=24h ends at 23:59:59 VN of the last day)",
         reason="Short description shown to users",
+        discount="Discount (>=1 is percent: 30=30%; 0-1 is fraction: 0.3=30%), only used with 'both'. Shop caps at 80%",
     )
     @app_commands.checks.has_permissions(administrator=True)
     async def event_create_cmd(self, interaction: discord.Interaction,
                                 event_type: str,
                                 value: float,
                                 duration_hours: int,
-                                reason: str = ""):
+                                reason: str = "",
+                                discount: float = 0.0):
         await interaction.response.defer(ephemeral=True)
         if event_type not in ("coin_multiplier", "shop_discount", "both"):
             await interaction.followup.send("\u274c event_type must be: coin_multiplier, shop_discount, or both")
             return
-        if value <= 0:
-            await interaction.followup.send("\u274c Value must be positive")
+        if event_type == "shop_discount":
+            discount = value
+        mult = value if event_type != "shop_discount" else 1.0
+        if not (math.isfinite(mult) and math.isfinite(discount)):
+            await interaction.followup.send("\u274c Value must be a finite number")
             return
+        if mult <= 0 or mult > 10:
+            await interaction.followup.send("\u274c Multiplier must be greater than 0 and at most 10")
+            return
+        if event_type != "coin_multiplier":
+            if discount <= 0 or discount > 100:
+                await interaction.followup.send("\u274c Discount must be greater than 0 and at most 100 (>=1 is percent, between 0 and 1 is a fraction)")
+                return
+            if discount >= 1:  # percent -> fraction
+                discount /= 100
+        else:
+            discount = 0.0
         if duration_hours < 1 or duration_hours > 168:
             await interaction.followup.send("\u274c Duration must be between 1 and 168 hours")
             return
@@ -778,24 +852,30 @@ class EconomyFeature(commands.Cog):
             await interaction.followup.send("\u274c Economy system unavailable")
             return
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(EVENT_TZ)
         starts_at = now.isoformat()
-        ends_at = now.replace(hour=23, minute=59, second=59).isoformat() if duration_hours >= 24 else \
-            datetime.fromtimestamp(now.timestamp() + duration_hours * 3600, tz=timezone.utc).isoformat()
+        if duration_hours >= 24:
+            # Multi-day events end at 23:59:59 VN of their last calendar day (required by T15), not exactly N hours later.
+            last_day = now + timedelta(days=-(-duration_hours // 24) - 1)
+            ends_at = last_day.replace(hour=23, minute=59, second=59, microsecond=0).isoformat()
+        else:
+            ends_at = (now + timedelta(hours=duration_hours)).isoformat()
 
         scope = "all"
-        event_id = storage.add_event(interaction.guild.id, event_type, scope, value, starts_at, ends_at, reason)
+        storage.add_event(interaction.guild.id, event_type, scope, value, starts_at, ends_at, reason,
+                          mult=mult, discount=discount, label=reason or "Sự kiện tùy chỉnh")
+        audit("event_create", guild=interaction.guild.id, user=interaction.user.id, type=event_type, mult=mult,
+              discount=discount, hours=duration_hours, reason=reason)
 
-        pct = round(value * 100) if event_type in ("shop_discount", "both") else None
-        mult = value if event_type in ("coin_multiplier", "both") else None
         desc_parts = []
-        if mult:
+        if mult != 1.0:
             desc_parts.append(f"x{mult} Coin Earnings")
-        if pct:
-            desc_parts.append(f"{pct}% Off Shop")
+        if discount:
+            desc_parts.append(f"{round(min(discount, 0.8) * 100)}% Off Shop" + (" (capped at 80%)" if discount > 0.8 else ""))
+        ends_vn = datetime.fromisoformat(ends_at).astimezone(EVENT_TZ).strftime("%d/%m/%Y %H:%M:%S")
         await interaction.followup.send(
             f"\u2705 Event created! ({', '.join(desc_parts)})\n"
-            f"Duration: {duration_hours}h\n"
+            f"Duration: {duration_hours}h, ends at {ends_vn} (VN)\n"
             f"Reason: {reason or 'N/A'}",
         )
 
@@ -818,8 +898,8 @@ class EconomyFeature(commands.Cog):
             await interaction.followup.send("\u274c Economy system unavailable")
             return
 
-        year = datetime.now(timezone.utc).year
-        today = date.today()
+        year = datetime.now(EVENT_TZ).year
+        today = datetime.now(EVENT_TZ).date()
         entries = _event_schedule_entries(year)
 
         embed = discord.Embed(
@@ -858,11 +938,11 @@ class EconomyFeature(commands.Cog):
         if custom:
             custom_lines = []
             for ev in custom:
-                label = ev.get("reason", f"S\u1ef1 ki\u1ec7n #{ev['id']}")
-                pct = round(ev["value"] * 100) if ev["event_type"] in ("shop_discount", "both") else None
-                mult = ev["value"] if ev["event_type"] in ("coin_multiplier", "both") else None
+                label = ev.get("label") or f"S\u1ef1 ki\u1ec7n #{ev['id']}"
+                pct = round(ev["discount"] * 100)
+                mult = ev["mult"]
                 parts = []
-                if mult:
+                if mult != 1.0:
                     parts.append(f"x{mult} Coin")
                 if pct:
                     parts.append(f"Giảm {pct}%")

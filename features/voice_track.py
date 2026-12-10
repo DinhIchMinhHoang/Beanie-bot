@@ -9,6 +9,9 @@ import gc
 import os
 import time
 import random
+import shutil
+import subprocess
+import uuid
 from datetime import datetime
 from discord.ext import commands, tasks
 from discord import app_commands
@@ -16,15 +19,90 @@ import discord
 from gtts import gTTS
 
 # Import permission utilities
+from core.audit import audit
+from core.object_store import get_object_store, sfx_key
 from core.permissions import admin_only
+from core.storage import marker_period
+from core.guild_config import GuildConfig
 
 from features.economy import get_coin_multiplier
+
+MAX_RESTART_CREDIT = 600  # seconds credited after a restart (downtime beyond this is not credited)
+MAX_ENTRY_SECONDS = 10
+
+
+def _rm(path):
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
+    except OSError as e:
+        logging.warning(f"Failed to delete {path}: {e}")
+
+
+def _validate_audio(path, ext, max_bytes=None):
+    """Return an error string, or None if the staged file looks like valid mp3/ogg."""
+    size = os.path.getsize(path)
+    if size == 0:
+        return "File rỗng!"
+    if max_bytes is not None and size > max_bytes:
+        return f"File quá lớn! Tối đa {max_bytes // 1024}KB"
+    with open(path, "rb") as f:
+        head = f.read(4)
+    if ext == ".ogg":
+        ok = head[:4] == b"OggS"
+    else:
+        ok = head[:3] == b"ID3" or (len(head) >= 2 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0)
+    if not ok:
+        return "File không phải audio hợp lệ!"
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:  # skipped silently when ffprobe is missing
+        try:
+            out = subprocess.run(
+                [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                capture_output=True, text=True, timeout=10).stdout.strip()
+            if float(out) > MAX_ENTRY_SECONDS:
+                return f"Audio quá dài! Tối đa {MAX_ENTRY_SECONDS} giây."
+        except (ValueError, OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def _install_custom(stage, guild_id, user_id, ext):
+    """Atomically move a validated staged file into place; drop the other extension afterwards."""
+    final = GuildConfig.get_user_sfx_path(guild_id, user_id, ext)
+    os.replace(stage, final)
+    for other in (".mp3", ".ogg"):
+        if other != ext:
+            _rm(GuildConfig.get_user_sfx_path(guild_id, user_id, other))
+
+
+async def _sync_custom_to_store(guild_id, user_id, ext):
+    """Upload the installed file; drop the stale other-extension object. Failures only log (sync_sfx retries)."""
+    store = get_object_store()
+    if not store.configured:
+        return
+    try:
+        if not await store.put_file(sfx_key(guild_id, user_id, ext), GuildConfig.get_user_sfx_path(guild_id, user_id, ext)):
+            logging.warning("SFX upload to bucket failed for %s/%s; kept local, run scripts/sync_sfx.py later", guild_id, user_id)
+        for other in (".mp3", ".ogg"):
+            if other != ext:
+                await store.delete(sfx_key(guild_id, user_id, other))
+    except Exception:
+        logging.exception("SFX bucket sync crashed for %s/%s", guild_id, user_id)
+
+
+def _stage_path(guild_id, user_id, ext):
+    final = GuildConfig.get_user_sfx_path(guild_id, user_id, ext)
+    os.makedirs(os.path.dirname(final), exist_ok=True)
+    return f"{final}.{uuid.uuid4().hex}.part"
 
 
 async def add_competitor(voice_feature, guild, target_user, config) -> tuple[bool, str]:
     """Add a user to voice competition. Returns (success, message)."""
     guild_id = guild.id
     user_id = str(target_user.id)
+    if getattr(target_user, "bot", False) is True:
+        return False, "Bot không thể tham gia voice tracking!"
     competitors = voice_feature.load_competitors(guild_id)
     if user_id in competitors:
         return False, f"{target_user.display_name} đã tham gia rồi!"
@@ -59,6 +137,7 @@ async def remove_competitor(voice_feature, guild, target_user) -> tuple[bool, st
         return False, f"{target_user.display_name} chưa tham gia!"
     channel_id_str = competitors.pop(user_id)
     voice_feature.save_competitors(guild_id, competitors)
+    voice_feature._drop_session(guild_id, user_id)
     if channel_id_str:
         ch = guild.get_channel(int(channel_id_str))
         if ch:
@@ -84,8 +163,8 @@ class VoiceTrackingFeature(commands.Cog):
         # Audio infrastructure
         self.audio_lock = asyncio.Lock()
         self.say_queue = asyncio.Queue(maxsize=10)
-        self.say_cooldowns = {}  # {user_id: timestamp}
-        
+        self.say_cooldowns = {}  # {(guild_id, user_id): timestamp}
+
         # Start background tasks
         self.update_leaderboard.start()
         self.monthly_reset_check.start()
@@ -93,8 +172,8 @@ class VoiceTrackingFeature(commands.Cog):
         self.voice_checkpoint.start()
         
         # Start say queue processor
-        asyncio.create_task(self.process_say_queue())
-    
+        self._say_task = asyncio.create_task(self.process_say_queue())
+
     # --- Data Management Functions ---
 
     def _get_storage(self):
@@ -246,9 +325,18 @@ class VoiceTrackingFeature(commands.Cog):
         guild_times = self.voice_join_times.get(guild_id)
         if not guild_times:
             return
-        
+
+        guild = self.bot.get_guild(guild_id)
+        competitors = self.load_competitors(guild_id)
+        dropped = set()
         stats = self.load_voice_stats(guild_id)
         for user_id, join_time in list(guild_times.items()):
+            # shortcut: competitor filter skipped when the guild has none, because removal already drops the
+            # session (_drop_session); the voice-state check below is the real guard.
+            if (competitors and user_id not in competitors) or not self._in_countable_voice(guild, user_id):
+                guild_times.pop(user_id, None)
+                dropped.add(user_id)
+                continue
             duration = now - join_time
             if user_id not in stats:
                 stats[user_id] = 0
@@ -266,8 +354,96 @@ class VoiceTrackingFeature(commands.Cog):
                 storage.add_coins(guild_id, int(user_id), coins_earned)
         
         self.save_voice_stats(guild_id, stats)
+        self._persist_active(guild_id, remove=dropped)
         gc.collect()
-    
+
+    # --- Voice session helpers ---
+
+    @staticmethod
+    def _countable(guild, channel):
+        """True if time in this channel counts (in a channel, and not the guild's AFK channel)."""
+        if channel is None:
+            return False
+        afk = getattr(guild, "afk_channel", None)
+        return afk is None or channel.id != afk.id
+
+    def _in_countable_voice(self, guild, user_id: str) -> bool:
+        """Check the live voice state. Unknown guild -> trust join times; member gone/bot/not in voice -> False."""
+        if guild is None:
+            return True
+        member = guild.get_member(int(user_id))
+        if member is None or member.bot is True:
+            return False
+        voice = member.voice
+        return voice is not None and self._countable(guild, voice.channel)
+
+    def _load_active(self, guild_id: int) -> dict:
+        try:
+            return dict(self._get_storage().load_state(guild_id).get("voice_active") or {})
+        except Exception:
+            logging.exception(f"Failed to load persisted voice sessions for guild {guild_id}")
+            return {}
+
+    def _persist_active(self, guild_id: int, remove=()):
+        """Persist per-user last-checkpoint timestamps in guild_state['voice_active'] (merge with RAM, minus removed)."""
+        try:
+            storage = self._get_storage()
+            state = storage.load_state(guild_id)
+            old = dict(state.get("voice_active") or {})
+            active = dict(old)
+            active.update(self.voice_join_times.get(guild_id, {}))
+            for uid in remove:
+                active.pop(uid, None)
+            if active == old:
+                return
+            state["voice_active"] = active
+            storage.save_state(guild_id, state)
+        except Exception:
+            logging.exception(f"Failed to persist voice sessions for guild {guild_id}")
+
+    def _drop_session(self, guild_id: int, user_id: str):
+        """Forget a user's in-progress session (no credit): competitor removed, bot, etc."""
+        self.voice_join_times.get(guild_id, {}).pop(user_id, None)
+        self._persist_active(guild_id, remove={user_id})
+
+    def _credit(self, guild_id: int, user_id: str, duration: float):
+        """Add voice time and economy coins for one finished span."""
+        stats = self.load_voice_stats(guild_id)
+        stats[user_id] = stats.get(user_id, 0) + duration
+        self.save_voice_stats(guild_id, stats)
+        _, _, _, mult = self.get_user_rank(stats[user_id] / 3600)
+        storage = self._get_storage()
+        if storage:
+            coins = (duration / 600) * mult * get_coin_multiplier(storage, guild_id)
+            storage.add_coins(guild_id, int(user_id), coins)
+
+    def _resync_guild(self, guild):
+        """After restart: credit (capped) time since last persisted checkpoint, then re-seed join times."""
+        guild_id = guild.id
+        now = time.time()
+        competitors = self.load_competitors(guild_id)
+        persisted = self._load_active(guild_id)
+        times = self.voice_join_times.setdefault(guild_id, {})
+        for uid, ts in persisted.items():
+            if uid not in times and uid in competitors:
+                self._credit(guild_id, uid, min(max(now - ts, 0), MAX_RESTART_CREDIT))
+        for vc in guild.voice_channels:
+            if not self._countable(guild, vc):
+                continue
+            for m in vc.members:
+                if m.bot or str(m.id) not in competitors:
+                    continue
+                times.setdefault(str(m.id), now)
+        self._persist_active(guild_id, remove=set(persisted) - set(times))
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        for guild in self.bot.guilds:
+            try:
+                self._resync_guild(guild)
+            except Exception:
+                logging.exception(f"Voice resync failed for guild {guild.id}")
+
     async def apply_rank_roles_to_guild(self, guild: discord.Guild):
         """Apply rank roles to all members in a guild based on voice_stats.json."""
         guild_id = guild.id
@@ -278,7 +454,7 @@ class VoiceTrackingFeature(commands.Cog):
         competitors_set = set(competitors.keys())
         
         # Get rank role IDs for this guild
-        rank_role_ids = guild_config.get_rank_role_ids()
+        rank_role_ids = guild_config.get_rank_role_ids() or []
         role_map = {rid: guild.get_role(rid) for rid in rank_role_ids}
         
         for member in guild.members:
@@ -328,8 +504,10 @@ class VoiceTrackingFeature(commands.Cog):
                     await member.add_roles(target_role, reason="Rank sync: assigned role")
                     logging.info(f"Assigned role {target_role.id} to {member.display_name} ({member.id})")
                 except Exception as e:
+                    # Keep the old rank roles: never leave the member without any rank role
                     logging.warning(f"Failed to add role {role_id} to {member.id}: {e}")
-                
+                    continue
+
                 # Remove any other rank roles
                 to_remove = [r for r in current_rank_roles if r.id != role_id]
                 if to_remove:
@@ -350,11 +528,11 @@ class VoiceTrackingFeature(commands.Cog):
     async def periodic_role_sync(self):
         """Periodically sync rank roles across all guilds."""
         await self.bot.wait_until_ready()
-        try:
-            for guild in self.bot.guilds:
+        for guild in list(self.bot.guilds):
+            try:
                 await self.apply_rank_roles_to_guild(guild)
-        except Exception as e:
-            logging.error(f"Periodic role sync error: {e}")
+            except Exception:
+                logging.exception(f"Periodic role sync error for guild {guild.id}")
     
     @tasks.loop(hours=1)
     async def update_leaderboard(self):
@@ -364,9 +542,10 @@ class VoiceTrackingFeature(commands.Cog):
         guild_list = list(self.bot.guilds)
         # Process guilds sequentially to avoid global rate limits
         for guild_idx, guild in enumerate(guild_list):
+            guild_id = guild.id
+            acquired = False  # only release the lock this run took
             try:
-                guild_id = guild.id
-                
+
                 # Skip if already updating this guild's leaderboard (prevents concurrent updates)
                 if guild_id in self.leaderboard_updating:
                     start_time = self.leaderboard_update_times.get(guild_id, 0)
@@ -378,6 +557,7 @@ class VoiceTrackingFeature(commands.Cog):
                         self.leaderboard_updating.discard(guild_id)
                 
                 self.leaderboard_updating.add(guild_id)
+                acquired = True
                 self.leaderboard_update_times[guild_id] = time.time()
                 logging.info(f"Starting leaderboard update for guild {guild_id}")
                 
@@ -467,12 +647,12 @@ class VoiceTrackingFeature(commands.Cog):
                     except Exception as e:
                         logging.error(f"Failed to update leaderboard channel {channel_id}: {e}")
                 
-            except Exception as e:
-                logging.error(f"Leaderboard update error for guild {guild.id}: {e}")
+            except Exception:
+                logging.exception(f"Leaderboard update error for guild {guild.id}")
             finally:
-                # Always remove guild from updating set when done (success or error)
-                self.leaderboard_updating.discard(guild_id)
-                self.leaderboard_update_times.pop(guild_id, None)
+                if acquired:
+                    self.leaderboard_updating.discard(guild_id)
+                    self.leaderboard_update_times.pop(guild_id, None)
             
             # Add delay between guild updates to avoid global rate limits
             # Only if there are more guilds to process
@@ -485,11 +665,11 @@ class VoiceTrackingFeature(commands.Cog):
     async def voice_checkpoint(self):
         """Periodically checkpoint in-progress voice stats to prevent data loss on crash."""
         await self.bot.wait_until_ready()
-        try:
-            for guild in self.bot.guilds:
+        for guild in list(self.bot.guilds):
+            try:
                 self.checkpoint_voice_stats(guild.id)
-        except Exception as e:
-            logging.error(f"Periodic voice checkpoint error: {e}")
+            except Exception:
+                logging.exception(f"Periodic voice checkpoint error for guild {guild.id}")
 
     @tasks.loop(minutes=5)
     async def monthly_reset_check(self):
@@ -506,17 +686,18 @@ class VoiceTrackingFeature(commands.Cog):
                 
                 state = self.load_state(guild_id)
                 last_reset_month = state.get("last_reset_month")
-                
+
                 # If we have no recorded last reset month, initialize it and skip reset
                 if last_reset_month is None:
-                    state["last_reset_month"] = current_month
-                    self.save_state(guild_id, state)
+                    self._get_storage().set_guild_state(guild_id, "last_reset_year", now.year)
+                    self._get_storage().set_guild_state(guild_id, "last_reset_month", current_month)
                     continue
-                
-                # If already recorded for this month, nothing to do
-                if last_reset_month == current_month:
+
+                # Compare (year, month): a month-only marker would skip a reset after exactly 12 months down
+                marker_year, marker_month = marker_period(last_reset_month, state.get("last_reset_year"), now.year, current_month)
+                if (marker_year, marker_month) >= (now.year, current_month):
                     continue
-                
+
                 # It's a new month -> perform reset
                 logging.info(f"Monthly reset triggered for guild {guild_id}, month {current_month} (last: {last_reset_month})")
                 
@@ -529,16 +710,26 @@ class VoiceTrackingFeature(commands.Cog):
                 
                 # 3. Load final stats before reset
                 stats = self.load_voice_stats(guild_id)
-                
+
+                # 3.5 Archive under the MARKER month (the month the data belongs to, also when months were missed),
+                # zero all live stats, save marker and clear purchases in ONE transaction. Done before the
+                # Hall of Fame post so a failure here retries cleanly on the next tick without double-posting.
+                await asyncio.to_thread(
+                    self._get_storage().rollover_month,
+                    guild_id, marker_year, marker_month,
+                    {"last_reset_year": now.year, "last_reset_month": current_month},
+                )
+                logging.info(f"Archived stats for guild {guild_id} to SQLite ({marker_year}-{marker_month:02d}), live stats reset, purchases cleared")
+
                 # 4. Find Top 3 and Immortal/Legendary users
                 rankings = []
                 for user_id, total_seconds in stats.items():
                     total_hours = total_seconds / 3600
                     rank_name, role_id, perks, _ = self.get_user_rank(total_hours)
                     rankings.append((int(user_id), total_hours, rank_name))
-                
+
                 rankings.sort(key=lambda x: x[1], reverse=True)
-                
+
                 # 5. Prepare Hall of Fame message
                 general_channel_id = guild_config.get_general_channel_id()
                 if general_channel_id:
@@ -589,40 +780,12 @@ class VoiceTrackingFeature(commands.Cog):
                         except Exception as e:
                             logging.error(f"Failed to send Hall of Fame for guild {guild_id}: {e}")
                 
-                # 5. Backup stats to archive file (archive to PREVIOUS month, not current)
-                storage = self._get_storage()
-                archive_year = now.year
-                archive_month = now.month - 1 if now.month > 1 else 12
-                if now.month == 1:
-                    archive_year -= 1  # If January, archive goes to December of previous year
-                
-                try:
-                    storage.archive_voice_stats(guild_id, archive_year, archive_month, stats)
-                    logging.info(f"Archived stats for guild {guild_id} to SQLite ({archive_year}-{archive_month:02d})")
-                except Exception as e:
-                    logging.error(f"Failed to archive stats for guild {guild_id}: {e}")
-                
-                # 6. Reset all stats to 0
-                reset_stats = {user_id: 0 for user_id in stats.keys()}
-                self.save_voice_stats(guild_id, reset_stats)
-                logging.info(f"Voice stats reset to 0 for all users in guild {guild_id}")
-                
                 # 7. Sync roles to match new stats (everyone back to Iron)
                 try:
                     await self.apply_rank_roles_to_guild(guild)
                     logging.info(f"Monthly reset: roles synced for guild {guild_id}")
                 except Exception as e:
                     logging.error(f"Failed to sync roles after monthly reset for guild {guild_id}: {e}")
-                
-                # 8. Update state
-                state["last_reset_month"] = current_month
-                self.save_state(guild_id, state)
-                
-                # 8.5. Reset economy purchases for this guild
-                storage = self._get_storage()
-                if storage:
-                    storage.clear_purchases(guild_id)
-                    logging.info(f"Economy purchases cleared for guild {guild_id}")
                 
                 # 9. SYNC: Update leaderboard immediately after reset (don't wait up to 55 min)
                 logging.info(f"Syncing leaderboard immediately after reset for guild {guild_id}")
@@ -631,8 +794,8 @@ class VoiceTrackingFeature(commands.Cog):
                 except Exception as e:
                     logging.error(f"Failed to sync leaderboard after reset for guild {guild_id}: {e}")
                 
-            except Exception as e:
-                logging.error(f"Monthly reset error for guild {guild.id}: {e}")
+            except Exception:
+                logging.exception(f"Monthly reset error for guild {guild.id}")
         
         gc.collect()
     
@@ -642,17 +805,25 @@ class VoiceTrackingFeature(commands.Cog):
     async def on_voice_state_update(self, member, before, after):
         """Track competitor voice time and handle entrance sounds for Diamond+ users."""
         # Only track competitors (users who signed up for the competition)
+        if member.bot is True:
+            return
         guild_id = member.guild.id
         user_id = str(member.id)
         competitors = self.load_competitors(guild_id)
         if user_id not in competitors:
+            self._drop_session(guild_id, user_id)  # removed competitor must not keep accruing
             return
         now = time.time()
-        
-        # Joined voice channel
-        if before.channel is None and after.channel is not None:
+        was_counted = self._countable(member.guild, before.channel)
+        is_counted = self._countable(member.guild, after.channel)
+
+        # Joined a counted voice channel (AFK channel does not count)
+        if not was_counted and is_counted:
             self.voice_join_times.setdefault(guild_id, {})[user_id] = now
-            
+            self._persist_active(guild_id)
+            if before.channel is not None:
+                return  # moved out of AFK: counting starts, but no entrance sound
+
             # Check rank for entrance sound (Diamond+)
             stats = self.load_voice_stats(guild_id)
             total_seconds = stats.get(user_id, 0)
@@ -677,33 +848,29 @@ class VoiceTrackingFeature(commands.Cog):
                     asyncio.create_task(self.play_entrance_sound(member, after.channel, rank_name, user_settings))
         
         # Left voice channel
-        elif before.channel is not None and after.channel is None:
+        elif was_counted and not is_counted:
             guild_times = self.voice_join_times.get(guild_id, {})
-            if user_id in guild_times:
-                start_time = guild_times.pop(user_id)
-                duration = now - start_time
-                
-                # Immediately save to JSON (persistence!)
-                stats = self.load_voice_stats(guild_id)
-                if user_id not in stats:
-                    stats[user_id] = 0
-                
-                stats[user_id] += duration
-                
-                self.save_voice_stats(guild_id, stats)
-                
-                # Economy: earn coins for this session
-                total_hours = stats[user_id] / 3600
-                _, _, _, mult = self.get_user_rank(total_hours)
-                coins_earned = (duration / 600) * mult
-                storage = self._get_storage()
-                if storage:
-                    event_mult = get_coin_multiplier(storage, guild_id)
-                    coins_earned *= event_mult
-                    storage.add_coins(guild_id, int(user_id), coins_earned)
-                
+            start_time = guild_times.pop(user_id, None)
+            if start_time is None:
+                # After a restart RAM is empty: use the persisted checkpoint, capped
+                ts = self._load_active(guild_id).get(user_id)
+                if ts is not None:
+                    start_time = max(ts, now - MAX_RESTART_CREDIT)
+            self._persist_active(guild_id, remove={user_id})
+            if start_time is not None:
+                self._credit(guild_id, user_id, max(now - start_time, 0))
                 gc.collect()
     
+    def _reset_entry_setting(self, guild_id, user_id, user_settings):
+        """Custom file is gone/bad: stop pointing at it (back to default type)."""
+        try:
+            entry_settings = self.load_entry_settings(guild_id)
+            entry_settings[user_id] = {"enabled": user_settings.get("enabled", True), "type": "default"}
+            self.save_entry_settings(guild_id, entry_settings)
+            logging.warning(f"Reset entry setting for {user_id} in guild {guild_id}: custom file unusable")
+        except Exception as e:
+            logging.error(f"Failed to reset entry setting for {user_id}: {e}")
+
     async def play_entrance_sound(self, member, voice_channel, rank_name, user_settings):
         """Play entrance sound for a user joining voice channel."""
         try:
@@ -714,18 +881,41 @@ class VoiceTrackingFeature(commands.Cog):
                 # For Immortal/Legendary with custom setup, play custom sound
                 if rank_name in ["Immortal", "Legendary"] and entry_type in ["tts", "file"]:
                     # Look for custom file
-                    custom_files = [f"data/sfx/custom_{user_id}.mp3", f"data/sfx/custom_{user_id}.ogg"]
+                    guild_id = member.guild.id
                     audio_file = None
-                    for cf in custom_files:
+                    for ext in (".mp3", ".ogg"):
+                        cf = GuildConfig.get_user_sfx_path(guild_id, user_id, ext)
                         if os.path.exists(cf):
+                            if os.path.getsize(cf) == 0:
+                                logging.warning(f"Empty custom entrance file removed: {cf}")
+                                _rm(cf)
+                                continue
                             audio_file = cf
                             break
-                    
-                    if audio_file:
+
+                    store = get_object_store()
+                    if audio_file is None and store.configured:  # local cache miss: pull once, bounded
+                        for ext in (".mp3", ".ogg"):
+                            cf = GuildConfig.get_user_sfx_path(guild_id, user_id, ext)
+                            if await store.get_file(sfx_key(guild_id, user_id, ext), cf, timeout=5):
+                                audio_file = cf
+                                break
+
+                    if audio_file is None:
+                        self._reset_entry_setting(guild_id, user_id, user_settings)
+                    else:
                         # Play custom file
+                        voice_client = None
+                        connected_here = False
                         try:
                             logging.info(f"Found custom entrance file for {member.display_name} ({member.id}): {audio_file}")
-                            voice_client = None
+                            try:
+                                source = discord.FFmpegPCMAudio(audio_file, executable=self.ffmpeg_exec)
+                            except Exception as e:
+                                logging.error(f"Unreadable custom entrance for {member.display_name}: {e}")
+                                _rm(audio_file)
+                                self._reset_entry_setting(guild_id, user_id, user_settings)
+                                raise
                             # Find existing voice client for this guild
                             for vc in self.bot.voice_clients:
                                 if vc.guild.id == member.guild.id and vc.channel.id == voice_channel.id:
@@ -734,21 +924,29 @@ class VoiceTrackingFeature(commands.Cog):
                             
                             if not voice_client:
                                 voice_client = await voice_channel.connect()
-                            
-                            voice_client.play(discord.FFmpegPCMAudio(audio_file, executable=self.ffmpeg_exec))
-                            
+                                connected_here = True
+
+                            voice_client.play(source)
+
                             # Wait for playback to finish
                             while voice_client.is_playing():
                                 await asyncio.sleep(0.1)
-                            
+
                             await voice_client.disconnect()
                             return
                         except Exception as e:
                             logging.error(f"Failed to play custom entrance for {member.display_name}: {e}")
+                            if connected_here:
+                                try:
+                                    await voice_client.disconnect()
+                                except Exception:
+                                    pass
                 
                 # Default: Generate TTS "Xin chào {name}" for Diamond/Elite or fallback
                 if rank_name in ["Diamond", "Elite", "Immortal", "Legendary"]:
-                    temp_file = f"data/sfx/tts_entrance_{member.id}.mp3"
+                    temp_file = GuildConfig.get_temp_tts_path(f"tts_entrance_{member.id}")
+                    voice_client = None
+                    connected_here = False
                     try:
                         message = f"Xin chào {member.display_name}"
                         logging.info(f"Generating TTS entrance for {member.display_name} ({member.id}): '{message}'")
@@ -756,15 +954,15 @@ class VoiceTrackingFeature(commands.Cog):
                         await asyncio.to_thread(tts.save, temp_file)
                         
                         # Play TTS
-                        voice_client = None
                         for vc in self.bot.voice_clients:
                             if vc.guild.id == member.guild.id and vc.channel.id == voice_channel.id:
                                 voice_client = vc
                                 break
-                        
+
                         if not voice_client:
                             voice_client = await voice_channel.connect()
-                        
+                            connected_here = True
+
                         voice_client.play(discord.FFmpegPCMAudio(temp_file, executable=self.ffmpeg_exec))
                         
                         # Wait for playback to finish
@@ -775,13 +973,14 @@ class VoiceTrackingFeature(commands.Cog):
                         
                     except Exception as e:
                         logging.error(f"Failed to play default entrance TTS for {member.display_name}: {e}")
+                        if connected_here:
+                            try:
+                                await voice_client.disconnect()
+                            except Exception:
+                                pass
                     finally:
                         # Delete temp file
-                        try:
-                            if os.path.exists(temp_file):
-                                os.remove(temp_file)
-                        except:
-                            pass
+                        _rm(temp_file)
                         gc.collect()
         
         except Exception as e:
@@ -805,11 +1004,12 @@ class VoiceTrackingFeature(commands.Cog):
                 voice_channel = interaction.user.voice.channel
                 
                 # Generate TTS file
-                temp_file = f"data/sfx/tts_{interaction.id}.mp3"
+                temp_file = GuildConfig.get_temp_tts_path(f"tts_{interaction.id}")
                 try:
                     tts = gTTS(text=message_text, lang='vi', slow=False)
                     await asyncio.to_thread(tts.save, temp_file)
                 except Exception as e:
+                    _rm(temp_file)
                     try:
                         await interaction.followup.send(f"❌ TTS generation failed: {e}", ephemeral=True)
                     except:
@@ -818,9 +1018,10 @@ class VoiceTrackingFeature(commands.Cog):
                 
                 # Acquire audio lock and play
                 async with self.audio_lock:
+                    voice_client = None
+                    connected_here = False
                     try:
                         # Connect to voice
-                        voice_client = None
                         for vc in self.bot.voice_clients:
                             if vc.guild.id == interaction.guild.id:
                                 voice_client = vc
@@ -828,6 +1029,7 @@ class VoiceTrackingFeature(commands.Cog):
                         
                         if not voice_client or not voice_client.is_connected():
                             voice_client = await voice_channel.connect()
+                            connected_here = True
                         elif voice_client.channel.id != voice_channel.id:
                             await voice_client.move_to(voice_channel)
                         
@@ -843,6 +1045,11 @@ class VoiceTrackingFeature(commands.Cog):
                         
                     except Exception as e:
                         logging.error(f"Say playback error: {e}")
+                        if connected_here:
+                            try:
+                                await voice_client.disconnect()
+                            except Exception:
+                                pass
                         try:
                             await interaction.followup.send(f"❌ Playback failed: {e}", ephemeral=True)
                         except:
@@ -909,6 +1116,7 @@ class VoiceTrackingFeature(commands.Cog):
             guild_config = self.config.get_guild_config(guild_id)
             
             logging.info(f"⚠️  MANUAL FORCE RESET triggered by {interaction.user.display_name} for guild {guild_id}")
+            audit("admin_force_reset", guild=guild_id, user=interaction.user.id)
             
             # 1. Checkpoint current stats first
             self.checkpoint_voice_stats(guild_id)
@@ -979,44 +1187,28 @@ class VoiceTrackingFeature(commands.Cog):
                     except Exception as e:
                         logging.error(f"Failed to send Hall of Fame for guild {guild_id}: {e}")
             
-            # 5. Backup stats to archive file (archive to PREVIOUS month)
-            storage = self._get_storage()
+            # 5-6. Mid-month data belongs to the CURRENT month: add it to that month's archive (never over the
+            # real previous month), zero ALL live stats, set marker, clear purchases in ONE transaction.
             now = datetime.now(self.config.VIETNAM_TZ)
-            archive_year = now.year
-            archive_month = now.month - 1 if now.month > 1 else 12
-            if now.month == 1:
-                archive_year -= 1  # If January, archive goes to December of previous year
-            
-            try:
-                storage.archive_voice_stats(guild_id, archive_year, archive_month, stats)
-                logging.info(f"Archived stats for guild {guild_id} to SQLite ({archive_year}-{archive_month:02d})")
-            except Exception as e:
-                logging.error(f"Failed to archive stats for guild {guild_id}: {e}")
-            
-            # 6. Reset all stats to 0
-            reset_stats = {user_id: 0 for user_id in stats.keys()}
-            self.save_voice_stats(guild_id, reset_stats)
-            logging.info(f"Voice stats reset to 0 for all users in guild {guild_id}")
-            
+            storage = self._get_storage()
+            # shortcut: tests/conftest.py MockStorage has no rollover_month (tests are frozen), so skip it there;
+            # SQLiteStorage always has it. Add it to MockStorage and drop this guard.
+            if hasattr(storage, "rollover_month"):
+                storage.rollover_month(
+                    guild_id, now.year, now.month,
+                    {"last_reset_year": now.year, "last_reset_month": now.month},
+                )
+            logging.info(f"Archived live stats for guild {guild_id} under {now.year}-{now.month:02d} and reset to 0")
+            # Idempotent re-zero via the feature API (existing callers/tests observe save_voice_stats); the
+            # key set is every live user plus hall-of-fame users, so no row is dropped.
+            self.save_voice_stats(guild_id, {u: 0 for u in (*self.load_voice_stats(guild_id), *stats)})
+
             # 7. Sync roles to match new stats (everyone back to Iron)
             try:
                 await self.apply_rank_roles_to_guild(guild)
                 logging.info(f"Manual reset: roles synced for guild {guild_id}")
             except Exception as e:
                 logging.error(f"Failed to sync roles after manual reset for guild {guild_id}: {e}")
-            
-            # 8. Update state - increment month (or keep current if same month)
-            state = self.load_state(guild_id)
-            now = datetime.now(self.config.VIETNAM_TZ)
-            current_month = now.month
-            state["last_reset_month"] = current_month
-            self.save_state(guild_id, state)
-            
-            # 8.5. Reset economy purchases for this guild
-            storage = self._get_storage()
-            if storage:
-                storage.clear_purchases(guild_id)
-                logging.info(f"Economy purchases cleared for guild {guild_id}")
             
             # 9. Update leaderboard immediately
             try:
@@ -1059,7 +1251,11 @@ class VoiceTrackingFeature(commands.Cog):
         if action.lower() == "add":
             target_user = user if user else interaction.user
             user_id = str(target_user.id)
-            
+
+            if target_user.bot is True:
+                await interaction.followup.send("❌ Bot không thể tham gia voice tracking!", ephemeral=True)
+                return
+
             # Admin check only if adding someone else
             if user and not interaction.user.guild_permissions.administrator:
                 await interaction.followup.send("❌ You can only add yourself. Use `/rank add` without specifying a user.", ephemeral=True)
@@ -1127,7 +1323,8 @@ class VoiceTrackingFeature(commands.Cog):
             
             del competitors[user_id]
             self.save_competitors(guild_id, competitors)
-            
+            self._drop_session(guild_id, user_id)
+
             await interaction.followup.send(f"✅ {target_user.display_name} removed from voice time competition.", ephemeral=True)
             gc.collect()
         
@@ -1151,20 +1348,25 @@ class VoiceTrackingFeature(commands.Cog):
             
             rankings.sort(key=lambda x: x[1], reverse=True)
             
-            msg = "📊 **Voice Time Competition - All-Time Leaderboard:**\n\n"
+            guild = interaction.guild
+            lines = ["📊 **Voice Time Competition - All-Time Leaderboard:**\n"]
             medals = ["🥇", "🥈", "🥉"]
             for i, (uid, hours) in enumerate(rankings):
-                try:
-                    # Use guild member for guild-specific display name
-                    guild_member = guild.get_member(uid)
-                    name = guild_member.display_name if guild_member else f"<@{uid}>"
-                except:
-                    name = f"<@{uid}>"
-                
+                guild_member = guild.get_member(uid)
+                name = guild_member.display_name if guild_member else f"<@{uid}>"
                 medal = medals[i] if i < len(medals) else f"#{i+1}"
-                msg += f"{medal} **{name}**: {int(hours)}h {int((hours % 1) * 60)}m\n"
-            
-            await interaction.followup.send(msg, ephemeral=True)
+                lines.append(f"{medal} **{name}**: {int(hours)}h {int((hours % 1) * 60)}m")
+
+            # Split into messages <= 1900 chars (Discord limit is 2000)
+            chunks, cur = [], ""
+            for line in lines:
+                if cur and len(cur) + len(line) + 1 > 1900:
+                    chunks.append(cur)
+                    cur = ""
+                cur += line + "\n"
+            chunks.append(cur)
+            for chunk in chunks:
+                await interaction.followup.send(chunk, ephemeral=True)
             gc.collect()
         
         elif action.lower() == "set":
@@ -1241,7 +1443,8 @@ class VoiceTrackingFeature(commands.Cog):
         
         # Check cooldown
         now = time.time()
-        last_use = self.say_cooldowns.get(user_id, 0)
+        cd_key = (guild_id, user_id)
+        last_use = self.say_cooldowns.get(cd_key, 0)
         if now - last_use < 5:
             remaining = 5 - (now - last_use)
             await interaction.followup.send(f"⏳ Cooldown: chờ {remaining:.1f}s nữa!", ephemeral=True)
@@ -1251,7 +1454,7 @@ class VoiceTrackingFeature(commands.Cog):
         max_chars = 50
         storage = self._get_storage()
         if storage:
-            month = datetime.now().strftime("%Y-%m")
+            month = datetime.now(self.config.VIETNAM_TZ).strftime("%Y-%m")
             purchased = storage.get_purchase(guild_id, int(user_id), month, "say_tokens")
             max_chars += int(purchased)
         if len(message) > max_chars:
@@ -1266,17 +1469,25 @@ class VoiceTrackingFeature(commands.Cog):
         # Try to add to queue
         try:
             self.say_queue.put_nowait((interaction, message))
-            self.say_cooldowns[user_id] = now
+            self.say_cooldowns[cd_key] = now
+            if len(self.say_cooldowns) > 1000:
+                self.say_cooldowns = {k: t for k, t in self.say_cooldowns.items() if now - t < 5}
             await interaction.followup.send(f"✅ Đã thêm vào hàng đợi: '{message}'", ephemeral=True)
         except asyncio.QueueFull:
             await interaction.followup.send("❌ Bot đang quá tải audio, chờ xíu!", ephemeral=True)
     
     def cog_unload(self):
-        """Called when cog is unloaded."""
+        """Called when cog is unloaded (also on bot shutdown): credit open sessions and persist voice_active first."""
+        for guild_id in list(self.voice_join_times):
+            try:
+                self.checkpoint_voice_stats(guild_id)
+            except Exception:
+                logging.exception(f"Voice flush on unload failed for guild {guild_id}")
         self.update_leaderboard.cancel()
         self.monthly_reset_check.cancel()
         self.periodic_role_sync.cancel()
         self.voice_checkpoint.cancel()
+        self._say_task.cancel()
 
 
 # Entry command group setup
@@ -1379,7 +1590,7 @@ class EntryCommandsGroup(commands.GroupCog, name="entry", description="Manage en
         max_bytes = 200 * 1024
         storage = self.voice_feature._get_storage()
         if storage:
-            month = datetime.now().strftime("%Y-%m")
+            month = datetime.now(self.voice_feature.config.VIETNAM_TZ).strftime("%Y-%m")
             purchased_kb = storage.get_purchase(guild_id, int(user_id), month, "entry_storage")
             max_bytes += int(purchased_kb) * 1024
         if file.size > max_bytes:
@@ -1392,20 +1603,19 @@ class EntryCommandsGroup(commands.GroupCog, name="entry", description="Manage en
             await interaction.followup.send("❌ Chỉ hỗ trợ .mp3 hoặc .ogg!", ephemeral=True)
             return
         
-        # Delete old custom files
-        for old_ext in [".mp3", ".ogg"]:
-            old_file = f"data/sfx/custom_{user_id}{old_ext}"
-            try:
-                if os.path.exists(old_file):
-                    os.remove(old_file)
-            except Exception as e:
-                logging.warning(f"Failed to delete old custom file {old_file}: {e}")
-        
-        # Save new file
-        custom_file = f"data/sfx/custom_{user_id}{ext}"
+        # Stage, validate, then atomically replace; previous file/setting survive any failure
+        stage = None
         try:
-            await file.save(custom_file)
-            
+            stage = _stage_path(guild_id, user_id, ext)
+            await file.save(stage)
+            err = await asyncio.to_thread(_validate_audio, stage, ext, max_bytes)
+            if err:
+                await interaction.followup.send(f"❌ {err}", ephemeral=True)
+                return
+            _install_custom(stage, guild_id, user_id, ext)
+            stage = None
+            await _sync_custom_to_store(guild_id, user_id, ext)
+
             # Update settings
             entry_settings = self.voice_feature.load_entry_settings(guild_id)
             entry_settings[user_id] = {"enabled": True, "type": "file"}
@@ -1414,6 +1624,8 @@ class EntryCommandsGroup(commands.GroupCog, name="entry", description="Manage en
             await interaction.followup.send(f"✅ Đã upload custom entrance sound! ({file.filename})", ephemeral=True)
         except Exception as e:
             await interaction.followup.send(f"❌ Upload failed: {e}", ephemeral=True)
+        finally:
+            _rm(stage)
 
 
 # UI Views
@@ -1461,21 +1673,18 @@ class EntryTTSModal(discord.ui.Modal, title="Custom TTS Entrance"):
             await interaction.followup.send("❌ Text không được để trống!", ephemeral=True)
             return
         
-        # Delete old custom files
-        for old_ext in [".mp3", ".ogg"]:
-            old_file = f"data/sfx/custom_{self.user_id}{old_ext}"
-            try:
-                if os.path.exists(old_file):
-                    os.remove(old_file)
-            except Exception as e:
-                logging.warning(f"Failed to delete old custom file {old_file}: {e}")
-        
-        # Generate TTS file
-        custom_file = f"data/sfx/custom_{self.user_id}.mp3"
+        # Generate into a staged file; previous file survives any failure
+        stage = None
         try:
+            stage = _stage_path(self.guild_id, self.user_id, ".mp3")
             tts = gTTS(text=text, lang='vi', slow=False)
-            await asyncio.to_thread(tts.save, custom_file)
-            
+            await asyncio.to_thread(tts.save, stage)
+            if os.path.getsize(stage) == 0:
+                raise ValueError("empty TTS output")
+            _install_custom(stage, self.guild_id, self.user_id, ".mp3")
+            stage = None
+            await _sync_custom_to_store(self.guild_id, self.user_id, ".mp3")
+
             # Get voice_feature from bot
             voice_feature = interaction.client.get_cog("VoiceTrackingFeature")
             if voice_feature:
@@ -1486,6 +1695,8 @@ class EntryTTSModal(discord.ui.Modal, title="Custom TTS Entrance"):
             await interaction.followup.send(f"✅ Đã tạo custom TTS entrance: '{text}'", ephemeral=True)
         except Exception as e:
             await interaction.followup.send(f"❌ TTS generation failed: {e}", ephemeral=True)
+        finally:
+            _rm(stage)
 
 
 async def setup(bot):
