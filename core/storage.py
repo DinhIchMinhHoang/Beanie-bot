@@ -1089,7 +1089,7 @@ class SQLiteStorage:
             """SELECT id, guild_id, event_type, scope, value, starts_at, ends_at, reason, active
                FROM economy_events
                WHERE guild_id IN (0, ?)
-               ORDER BY starts_at DESC""",
+               ORDER BY starts_at DESC, id DESC""",  # id tiebreak: Windows clock ties made "newest first" random
             (guild_id,),
         )
         return [dict(row) for row in rows]

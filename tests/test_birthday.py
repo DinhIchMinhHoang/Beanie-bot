@@ -263,8 +263,9 @@ class TestBirthdayFeature:
                 
                 # Should send birthday message
                 mock_channel.send.assert_called_once()
-                message = mock_channel.send.call_args[0][0]
-                assert "BirthdayUser" in message
+                kwargs = mock_channel.send.call_args.kwargs
+                assert "BirthdayUser" in kwargs["embed"].title
+                assert "<@123456>" in kwargs["content"]
 
     @pytest.mark.asyncio
     async def test_birthday_channel_cmd_add_success(self, birthday_feature, mock_interaction, mock_config):

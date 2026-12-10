@@ -20,6 +20,7 @@ from gtts import gTTS
 
 # Import permission utilities
 from core.audit import audit
+from core.banners import build_hall_of_fame_embeds
 from core.object_store import get_object_store, sfx_key
 from core.permissions import admin_only
 from core.storage import marker_period
@@ -661,6 +662,28 @@ class VoiceTrackingFeature(commands.Cog):
         
         gc.collect()
     
+    async def _post_hall_of_fame(self, guild, channel, rankings, period_label, footer):
+        """Post the Hall of Fame banner. A send failure is logged and audited, never raised (the reset is already saved)."""
+        entries = []
+        top_avatar = None
+        for user_id, hours, rank_name in rankings:  # already sorted desc
+            member = guild.get_member(int(user_id))
+            if member is not None and getattr(member, "bot", False) is True:
+                continue
+            if not entries:
+                url = getattr(getattr(member, "display_avatar", None), "url", None)
+                top_avatar = url if isinstance(url, str) else None
+            name = member.display_name if member is not None else f"User {user_id}"
+            entries.append({"display_name": name, "hours": hours, "rank_name": rank_name})
+        embeds = build_hall_of_fame_embeds(
+            entries, period_label=period_label, footer=footer, thumbnail_url=top_avatar
+        )
+        try:
+            await channel.send(embeds=embeds, allowed_mentions=discord.AllowedMentions.none())
+        except Exception:  # HTTPException and anything else: the reset is already persisted
+            logging.exception(f"Failed to send Hall of Fame for guild {guild.id}")
+            audit("hall_of_fame_failed", guild=guild.id, period=period_label)
+
     @tasks.loop(minutes=5)
     async def voice_checkpoint(self):
         """Periodically checkpoint in-progress voice stats to prevent data loss on crash."""
@@ -735,50 +758,10 @@ class VoiceTrackingFeature(commands.Cog):
                 if general_channel_id:
                     channel = self.bot.get_channel(general_channel_id)
                     if channel and rankings:
-                        embed = discord.Embed(
-                            title="🏆 HỘI ĐƯỜNG DANH VỌNG - THÁNG QUA 🏆",
-                            description=f"Chúc mừng những chiến binh đã cống hiến thời gian cho server!",
-                            color=discord.Color.gold()
+                        await self._post_hall_of_fame(
+                            guild, channel, rankings, f"{marker_month:02d}/{marker_year}",
+                            f"Stats reset vào {now.strftime('%d/%m/%Y %H:%M')} (Giờ Việt Nam)",
                         )
-                        
-                        medals = ["🥇", "🥈", "🥉"]
-                        
-                        for i, (user_id, hours, rank_name) in enumerate(rankings):
-                            try:
-                                guild_member = guild.get_member(int(user_id))
-                                name = guild_member.display_name if guild_member else f"<@{user_id}>"
-                            except Exception:
-                                name = f"<@{user_id}>"
-                            
-                            if i < 3:
-                                medal = medals[i]
-                                embed.add_field(
-                                    name=f"{medal} {name}",
-                                    value=f"**{int(hours)}h {int((hours % 1) * 60)}m** - Rank: {rank_name}",
-                                    inline=False
-                                )
-                        
-                        # Everyone else (#4+) as individual ⭐ fields
-                        remaining = rankings[3:]
-                        if remaining:
-                            for i, (uid, hours, rank_name) in enumerate(remaining, start=4):
-                                try:
-                                    guild_member = guild.get_member(int(uid))
-                                    display = guild_member.display_name if guild_member else f"<@{uid}>"
-                                except Exception:
-                                    display = f"<@{uid}>"
-                                embed.add_field(
-                                    name=f"⭐ {display}",
-                                    value=f"**#{i}** - **{int(hours)}h {int((hours % 1) * 60)}m** - Rank: {rank_name}",
-                                    inline=False
-                                )
-                        
-                        embed.set_footer(text=f"Stats reset vào {now.strftime('%d/%m/%Y %H:%M')} (Giờ Việt Nam)")
-                        
-                        try:
-                            await channel.send(embed=embed)
-                        except Exception as e:
-                            logging.error(f"Failed to send Hall of Fame for guild {guild_id}: {e}")
                 
                 # 7. Sync roles to match new stats (everyone back to Iron)
                 try:
@@ -1123,9 +1106,13 @@ class VoiceTrackingFeature(commands.Cog):
             
             # 2. Load PREVIOUS MONTH's archived stats for hall of fame (not current fresh stats)
             stats = self.load_previous_month_archived_stats(guild_id)
+            label_now = datetime.now(self.config.VIETNAM_TZ)
+            hof_label = (f"{label_now.month - 1:02d}/{label_now.year}" if label_now.month > 1
+                         else f"12/{label_now.year - 1}")
             if not stats:
                 logging.warning(f"No archived stats found for manual reset hall of fame, falling back to current stats")
                 stats = self.load_voice_stats(guild_id)
+                hof_label = f"{label_now.month:02d}/{label_now.year}"
             
             # 3. Find Top 3 and Immortal/Legendary users
             rankings = []
@@ -1142,50 +1129,10 @@ class VoiceTrackingFeature(commands.Cog):
                 channel = self.bot.get_channel(general_channel_id)
                 if channel and rankings:
                     now = datetime.now(self.config.VIETNAM_TZ)
-                    embed = discord.Embed(
-                        title="🏆 HỘI ĐƯỜNG DANH VỌNG - THÁNG QUA 🏆",
-                        description=f"Chúc mừng những chiến binh đã cống hiến thời gian cho server!",
-                        color=discord.Color.gold()
+                    await self._post_hall_of_fame(
+                        guild, channel, rankings, hof_label,
+                        f"⚠️ MANUAL RESET bởi {interaction.user.display_name} lúc {now.strftime('%d/%m/%Y %H:%M')} (Giờ Việt Nam)",
                     )
-                    
-                    medals = ["🥇", "🥈", "🥉"]
-                    
-                    for i, (user_id, hours, rank_name) in enumerate(rankings):
-                        try:
-                            guild_member = guild.get_member(int(user_id))
-                            name = guild_member.display_name if guild_member else f"<@{user_id}>"
-                        except Exception:
-                            name = f"<@{user_id}>"
-                        
-                        if i < 3:
-                            medal = medals[i]
-                            embed.add_field(
-                                name=f"{medal} {name}",
-                                value=f"**{int(hours)}h {int((hours % 1) * 60)}m** - Rank: {rank_name}",
-                                inline=False
-                            )
-                    
-                    # Everyone else (#4+) as individual ⭐ fields
-                    remaining = rankings[3:]
-                    if remaining:
-                        for i, (uid, hours, rank_name) in enumerate(remaining, start=4):
-                            try:
-                                guild_member = guild.get_member(int(uid))
-                                display = guild_member.display_name if guild_member else f"<@{uid}>"
-                            except Exception:
-                                display = f"<@{uid}>"
-                            embed.add_field(
-                                name=f"⭐ {display}",
-                                value=f"**#{i}** - **{int(hours)}h {int((hours % 1) * 60)}m** - Rank: {rank_name}",
-                                inline=False
-                            )
-                    
-                    embed.set_footer(text=f"⚠️ MANUAL RESET by {interaction.user.display_name} at {now.strftime('%d/%m/%Y %H:%M')} (Giờ Việt Nam)")
-                    
-                    try:
-                        await channel.send(embed=embed)
-                    except Exception as e:
-                        logging.error(f"Failed to send Hall of Fame for guild {guild_id}: {e}")
             
             # 5-6. Mid-month data belongs to the CURRENT month: add it to that month's archive (never over the
             # real previous month), zero ALL live stats, set marker, clear purchases in ONE transaction.
@@ -1234,9 +1181,10 @@ class VoiceTrackingFeature(commands.Cog):
     
     @app_commands.command(name="rank", description="Join or manage voice time competition")
     @app_commands.describe(
-        action="Action: add, remove, list, or set",
+        action="Action: add, remove, list, set, or coin",
         user="User to add/remove/set from competition (leave empty for add/list)",
-        seconds="Seconds to set (required for 'set' action)"
+        seconds="Seconds to set (required for 'set' action)",
+        coins="Coins to give (required for 'coin' action, admin only)"
     )
     async def rank_cmd(self, interaction: discord.Interaction, action: str, user: discord.Member = None, seconds: int = None, coins: int = None):
         """Manage voice time competition list."""

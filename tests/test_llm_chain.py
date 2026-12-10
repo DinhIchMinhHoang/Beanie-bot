@@ -183,7 +183,7 @@ async def test_turn_loop_uses_chain_and_passes_max_tokens(mock_bot, mock_config)
     msg = _message()
     await _run(f, msg)
     assert [c["model"] for c in client.calls] == [FREE1, PAID1]
-    assert client.calls[0]["max_tokens"] == 400
+    assert client.calls[0]["max_tokens"] == 2000
     assert "extra_body" not in client.calls[0] and "provider" not in client.calls[0]
     assert msg.reply.call_args[0][0] == "xin chao"
     assert f.chain.paid_used_today() == 1

@@ -190,7 +190,7 @@ def test_config_import_survives_bad_ints(tmp_path):
     r = subprocess.run([sys.executable, "-c", "from core.config import BotConfig as B; print(B.GUILD_ID, B.RCON_PORT, B.AI_MAX_TOKENS)"],
                        cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
-    assert r.stdout.split() == ["0", "25575", "400"]
+    assert r.stdout.split() == ["0", "25575", "2000"]
 
 
 def test_storage_call_timeout_and_slow_log(tmp_path, caplog):
@@ -337,13 +337,12 @@ def test_missing_privileged_intents(m):
 
 
 @pytest.mark.asyncio
-async def test_help_has_monthly_reset_page(m):
-    iv = SimpleNamespace(response=SimpleNamespace(send_message=AsyncMock()))
+async def test_help_is_generated_from_catalog(m):
+    iv = SimpleNamespace(response=SimpleNamespace(send_message=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()))
     await m.help_command.callback(iv)
     embeds = iv.response.send_message.await_args.kwargs["embeds"]
-    titles = [e.title for e in embeds]
-    assert len(embeds) == 6 and "RANKING" in titles[4] and "MONTHLY RESET" in titles[5]
-    assert "�" not in "".join(f.name for e in embeds for f in e.fields)
+    assert embeds and "TRỢ GIÚP" in embeds[0].title
+    assert "�" not in "".join((e.title or "") + (e.description or "") for e in embeds)
 
 
 # ----------------------------------------------------------------- graceful close

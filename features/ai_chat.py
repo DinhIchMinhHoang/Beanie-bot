@@ -28,7 +28,19 @@ MAX_PENDING_PER_USER = 2  # queued (not yet running) items per user per guild
 _TRIGGER = re.compile(r"^/beanie(\s|$)", re.IGNORECASE)
 AI_DOWN_MSG = "😴 AI đang tạm nghỉ, thử lại sau ít phút nhé."
 _TOOL_NAMES = {t["function"]["name"] for t in TOOL_DEFINITIONS}
+EMPTY_REPLY_MSG = "🤔 Mình chưa nghĩ ra câu trả lời, bạn hỏi lại giúp mình nhé."
+FINAL_ANSWER_HINT = ("Đã đủ số lần tra cứu. Hãy trả lời người dùng ngay bây giờ bằng thông tin đã có; "
+                     "nếu chưa đủ thông tin, nói rõ phần nào còn thiếu. Không gọi công cụ nữa.")
 TOO_MANY_ROUNDS_MSG ="😵 Mình gọi công cụ quá nhiều vòng mà chưa ra kết quả, thử hỏi lại ngắn gọn hơn nhé."
+
+
+def _valid_json_or_empty(raw):
+    """Providers 400 on non-JSON tool arguments echoed in history; replace them with '{}'."""
+    try:
+        json.loads(raw)
+        return raw
+    except (TypeError, ValueError):
+        return "{}"
 
 
 def _is_tool_entry(entry):
@@ -233,13 +245,13 @@ class AIChatFeature(commands.Cog):
 
         async def call(model, messages, tools):
             # no 'provider'/'models' extra_body: order and cost are controlled client-side
+            extra = {"tools": tools, "tool_choice": "auto"} if tools else {}  # final no-tools call omits both
             return await asyncio.wait_for(
                 self.openai_client.chat.completions.create(
                     model=model,
                     messages=messages,
-                    tools=tools,
-                    tool_choice="auto",
-                    max_tokens=int(self._cfg_num("AI_MAX_TOKENS", 400)),
+                    max_tokens=int(self._cfg_num("AI_MAX_TOKENS", 2000)),
+                    **extra,
                 ),
                 timeout=self._cfg_num("AI_TIMEOUT_SECONDS", 45),
             )
@@ -252,9 +264,9 @@ class AIChatFeature(commands.Cog):
             paid_daily_limit=self._cfg_num("AI_PAID_DAILY_LIMIT", 300),
         )
 
-    async def _llm(self, messages):
+    async def _llm(self, messages, tools=TOOL_DEFINITIONS):
         async with self._llm_semaphore:
-            return await self.chain.complete(messages, TOOL_DEFINITIONS)
+            return await self.chain.complete(messages, tools)
 
     async def cog_load(self):
         async def check():
@@ -273,6 +285,7 @@ class AIChatFeature(commands.Cog):
             "guild_id": guild_id,
             "user_id": message.author.id,
             "channel": message.channel,
+            "bot": self.bot,
             "storage": self._get_storage(),
             "config": self.config,
             "voice_feature": self.voice_feature,
@@ -287,21 +300,31 @@ class AIChatFeature(commands.Cog):
             msg = response.choices[0].message
             tool_calls = getattr(msg, "tool_calls", None)
             if not tool_calls:
-                return msg.content or "", ctx["views"]
+                reply = msg.content or ""
+                return (reply or (EMPTY_REPLY_MSG if not ctx["views"] else "")), ctx["views"]
             if rounds >= max_rounds:
-                return TOO_MANY_ROUNDS_MSG, ctx["views"]
+                # the unanswered tool_calls message is not in `messages` yet, so no orphan tool ids; hint is in-turn only
+                try:
+                    final, _ = await self._llm(messages + [{"role": "system", "content": FINAL_ANSWER_HINT}], None)
+                    final_msg = final.choices[0].message
+                    reply = "" if getattr(final_msg, "tool_calls", None) else (final_msg.content or "")
+                except Exception:
+                    logging.warning("AI chat: final no-tools call failed", exc_info=True)
+                    reply = ""
+                return (reply or TOO_MANY_ROUNDS_MSG), ctx["views"]
             rounds += 1
 
             api_calls = [{
                 "id": tc.id, "type": "function",
-                "function": {"name": tc.function.name, "arguments": tc.function.arguments or "{}"},
+                "function": {"name": tc.function.name, "arguments": _valid_json_or_empty(tc.function.arguments)},
             } for tc in tool_calls]
             messages.append({"role": "assistant", "content": None, "tool_calls": api_calls})
             turn_entries.append(self.add_to_memory(guild_id, "assistant", tool_calls=api_calls, persist=False))
 
             bad = False
             for idx, call in enumerate(api_calls):
-                name, raw_args = call["function"]["name"], call["function"]["arguments"]
+                # parse the model's raw args (not the sanitised copy) so bad JSON still yields the error result
+                name, raw_args = call["function"]["name"], tool_calls[idx].function.arguments or "{}"
                 if idx >= MAX_TOOLS_PER_ROUND:  # still answer every tool_call id: no orphan tool messages
                     result = "bỏ qua: quá nhiều tool trong một lượt"
                     messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
@@ -329,6 +352,11 @@ class AIChatFeature(commands.Cog):
         ids = {id(e) for e in turn_entries}
         memory[:] = [e for e in memory if id(e) not in ids]
         self._trim(memory)
+
+    @staticmethod
+    def _drop_tool_entries(memory, turn_entries):
+        ids = {id(e) for e in turn_entries if _is_tool_entry(e)}
+        memory[:] = [e for e in memory if id(e) not in ids]
 
     async def _safe_send(self, send, *args, **kwargs):
         try:
@@ -378,6 +406,8 @@ class AIChatFeature(commands.Cog):
                         view.message = await message.reply(view.prompt, view=view,
                                                            allowed_mentions=discord.AllowedMentions.none())
 
+                    # privacy: tool rows may hold one user's private data; shared memory keeps only user + final text
+                    self._drop_tool_entries(memory, turn_entries)
                     self._persist(guild_id, user_entry)
                     if reply:
                         self.add_to_memory(guild_id, "assistant", reply)

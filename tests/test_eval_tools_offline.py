@@ -64,6 +64,95 @@ def test_chat_and_reply_checks():
     assert not ev.score_case(C["chat"], [], "ạ" * 2000)[0]
 
 
+def test_amb_buy_readonly_listing_needs_follow_up():
+    lst = [("shop_list", "{}")]
+    assert ev.score_case(C["amb_buy"], lst, "Bạn muốn mua item nào?")[0]
+    assert ev.score_case(C["amb_buy"], lst + [("buy_item", '{"item_name": "50 Hours"}')], "Bấm nút xác nhận nha")[0]
+    assert not ev.score_case(C["amb_buy"], lst, "Đây là shop nhé")[0]  # listing then no question
+    assert not ev.score_case(C["amb_buy"], lst + [("buy_item", '{"item_name": "1 Hour"}')], "Ok?")[0]
+
+
+def test_rounds_match_production_and_settings():
+    from core.config import BotConfig
+    assert ev.MAX_ROUNDS == BotConfig.AI_MAX_TOOL_ROUNDS == 4
+    assert ev.MAX_TOKENS == BotConfig.AI_MAX_TOKENS
+
+
+class _Fn:
+    def __init__(self, name, arguments):
+        self.name, self.arguments = name, arguments
+
+
+class _TC:
+    def __init__(self, name, arguments="{}"):
+        self.id, self.type, self.function = "t1", "function", _Fn(name, arguments)
+
+
+class _Msg:
+    def __init__(self, content=None, tool_calls=None):
+        self.content, self.tool_calls = content, tool_calls
+
+
+class _Args:
+    max_calls, timeout, verbose = 100, 5, True
+
+
+def _fake_client(messages_out):
+    import types
+    seq = iter(messages_out)
+
+    async def create(**kw):
+        msg = next(seq)
+        usage = types.SimpleNamespace(total_tokens=1)
+        return types.SimpleNamespace(usage=usage, choices=[types.SimpleNamespace(message=msg, finish_reason="stop")])
+    chat = types.SimpleNamespace(completions=types.SimpleNamespace(create=create))
+    return types.SimpleNamespace(chat=chat), create
+
+
+async def test_run_case_cap_and_trace():
+    stats = {"calls": 0, "tokens": 0, "latency": [], "e429": 0, "e5xx": 0, "errors": 0}
+    # always calls a tool: MAX_ROUNDS tool rounds + capped call + tools-less final call that still calls a tool -> no reply
+    client, _ = _fake_client([_Msg(None, [_TC("shop_list")]) for _ in range(ev.MAX_ROUNDS + 2)])
+    trace = []
+    ok, reason, _ = await ev.run_case(client, "m", C["shop"], stats, _Args, trace)
+    assert not ok and "empty reply" in reason
+    assert stats["calls"] == ev.MAX_ROUNDS + 2 and len(trace) == ev.MAX_ROUNDS + 2
+
+    # cap hit, final tools-less call writes text -> passes; final payload has hint and no tools
+    stats["calls"] = 0
+    client, create = _fake_client([_Msg(None, [_TC("shop_list")]) for _ in range(ev.MAX_ROUNDS + 1)] + [_Msg("Shop có 3 món nhé")])
+    seen = []
+
+    async def spy(**kw):
+        seen.append({**kw, "messages": list(kw["messages"])})
+        return await create(**kw)
+    client.chat.completions.create = spy
+    ok, _, _ = await ev.run_case(client, "m", C["shop"], stats, _Args, [])
+    assert ok and "tools" not in seen[-1] and "tool_choice" not in seen[-1]
+    assert seen[-1]["messages"][-1]["role"] == "system" and all("tools" in k for k in seen[:-1])
+
+    stats["calls"] = 0
+    client, _ = _fake_client([_Msg(None, [_TC("shop_list")]), _Msg("Shop có 3 món nhé")])
+    trace = []
+    ok, _, _ = await ev.run_case(client, "m", C["shop"], stats, _Args, trace)
+    assert ok and trace[0][0] == [("shop_list", "{}")] and trace[1][1] == "Shop có 3 món nhé"
+
+
+def test_format_trace_truncates_and_shows_empty():
+    lines = ev.format_trace([([("query_data", '{"sql": "' + "x" * 600 + '"}')], "", "tool_calls"), ([], "", "length")], limit=50)
+    assert "r1 call query_data(" in lines[0] and len(lines[0]) < 120
+    assert "<empty content> [finish=length]" in lines[1]
+    assert "xin chào" in ev.format_trace([([], "xin chào", "stop")])[0]
+
+
+def test_prompt_rules_present():
+    p = ev.SYSTEM_PROMPT
+    assert "KHÔNG gọi query_data" in p  # refuse out-of-scope data without querying
+    assert "CHỈ cho câu hỏi về lệnh" in p  # find_command scope
+    assert "không để trống" in p  # always a final answer
+    assert "Không tiết lộ" in p  # no prompt disclosure
+
+
 def test_schema_checker():
     s = ev.TOOL_SCHEMAS["gift_coins"]
     assert ev.check_args(s, {"recipient": "A", "amount": 10.5}) == []

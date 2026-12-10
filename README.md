@@ -71,7 +71,7 @@ Manually trigger or manage the monthly voice stats reset process.
 
 - **Auto Reset**: Automatically resets stats at month boundary (00:00 UTC on 1st of month)
 - **Manual Trigger**: Admin command for testing or emergency resets
-- **Hall of Fame**: Posts top 3 users and elite members before reset
+- **Hall of Fame**: Posts the top 3 podium and the full ranking (top 50) as clean embed banners before reset
 - **Rank Sync**: Automatically resets all members to Iron rank after reset
 - **Archive**: Previous month stats backed up for historical reference
 
@@ -837,6 +837,6 @@ Happy botting! 🚀
 ---
 
 **Last Updated**: March 15, 2026
-**Version**: 1.0.0
+**Version**: 3.0.0
 **Status**: Production Ready ✅
 

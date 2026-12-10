@@ -20,7 +20,8 @@ VN_TZ = pytz.timezone("Asia/Ho_Chi_Minh")
 MAX_WAIT_PER_MODEL = 10      # seconds of backoff sleeping per model per request
 BAD_OUTPUT_LIMIT = 3         # consecutive bad outputs before a short cooldown
 BAD_OUTPUT_COOLDOWN = 300    # seconds
-MODELS_URL = "https://openrouter.ai/api/v1/models"
+EMPTY_LENGTH = "empty_length"  # finish_reason=length with no content and no tool_calls
+MODELS_URL ="https://openrouter.ai/api/v1/models"
 
 
 class AllModelsFailed(Exception):
@@ -130,6 +131,10 @@ class LLMChain:
             raise _BadResponse("empty_choices")
         if getattr(choices[0], "finish_reason", None) == "error":
             raise _BadResponse("finish_reason_error")
+        m = choices[0].message
+        if getattr(choices[0], "finish_reason", None) == "length" and not getattr(m, "content", None) \
+                and not getattr(m, "tool_calls", None):
+            raise _BadResponse(EMPTY_LENGTH)  # reasoning model spent all max_tokens thinking
 
     async def _try_model(self, model, messages, tools):
         """Returns (response, None) or (None, reason). Unknown exceptions propagate."""
@@ -142,6 +147,10 @@ class LLMChain:
                 return resp, None
             except _BadResponse as e:
                 reason, delay = str(e), None
+                if reason == EMPTY_LENGTH:
+                    # same model + same max_tokens would starve again: quality failure, go to the next model (no cooldown)
+                    self.report_bad_output(model)
+                    return None, reason
             except Exception as e:
                 status, text = _status(e), str(e).lower()
                 if status == 429:
@@ -186,7 +195,7 @@ class LLMChain:
                 self._roll_day()
                 self._counts[model] = self._counts.get(model, 0) + 1
                 return resp, model
-            if not self.in_cooldown(model):
+            if reason != EMPTY_LENGTH and not self.in_cooldown(model):
                 self._cooldown(model, reason)
             prev, prev_reason = model, reason
         logging.warning("llm_switch from=%s to=none reason=all_failed", prev or "none")
