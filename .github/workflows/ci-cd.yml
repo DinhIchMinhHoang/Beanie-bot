@@ -1,0 +1,209 @@
+# CI/CD: test -> build image (GitHub runner) -> deploy over Tailscale + SSH (server only pulls).
+#
+# Required GitHub configuration (set by the repo owner, see docs/CICD.md):
+#   Secrets: scope them to the `production` ENVIRONMENT only (not repo-level), and restrict that
+#   environment's deployment branches to `main` (see docs/CICD.md):
+#     TS_OAUTH_CLIENT_ID   Tailscale OAuth client id (scope auth_keys write, tag:ci)
+#     TS_OAUTH_SECRET      Tailscale OAuth client secret
+#     DEPLOY_SSH_KEY       private ed25519 key whose .pub is in claude@bean-server authorized_keys
+#     DEPLOY_KNOWN_HOSTS   server host key line, `ssh-keyscan -t ed25519 100.109.221.32`
+#   Environment `production` (Settings > Environments). Required reviewers are optional: with them,
+#   every deploy waits for a manual approval.
+name: CI-CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing image tag to deploy (redeploy/rollback). Empty = build and deploy this commit."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  # PRs get their own group so a PR run can never cancel a running deploy.
+  group: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref) || 'deploy' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/dinhichminhhoang/beanie-bot
+  SERVER: 100.109.221.32
+  SERVER_USER: claude
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+      - name: Offline self-check
+        env:
+          DISCORD_TOKEN: dummy
+        run: |
+          export BEANIE_BASE_DIR="$(mktemp -d)"
+          python main.py --check
+      - name: Tests
+        run: pytest tests/ -q -p no:cacheprovider
+
+  build:
+    needs: test
+    # Dispatch with an empty tag = full pipeline (build + deploy). Always from main.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.tag == ''))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compute tag
+        id: tag
+        run: echo "tag=sha-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      # TODO: pin by SHA after verifying the commit (not pinned: SHA not known with certainty).
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/dinhichminhhoang/beanie-bot
+          tags: |
+            type=raw,value=${{ steps.tag.outputs.tag }}
+            type=raw,value=latest
+      - id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+      - name: Summary
+        run: echo "Pushed ${{ steps.tag.outputs.tag }} ${{ steps.push.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: build
+    # Dispatch with a non-empty `tag` skips build and deploys that existing tag; test results are NOT
+    # required for it (redeploy/rollback must work even if tests are red). Always from main.
+    if: >-
+      always() && !cancelled() &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'DinhIchMinhHoang/Beanie-bot' &&
+      github.event_name != 'pull_request' &&
+      (needs.build.result == 'success' ||
+       (needs.build.result == 'skipped' && github.event_name == 'workflow_dispatch' && inputs.tag != ''))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: production
+    permissions:
+      contents: read
+      packages: read
+    env:
+      DEPLOY_TAG: ${{ inputs.tag != '' && inputs.tag || needs.build.outputs.tag }}
+      DEPLOY_DIGEST: ${{ needs.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate inputs
+        env:
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          [[ -n "$DEPLOY_TAG" ]] || { echo "no tag to deploy: no build output and no inputs.tag"; exit 1; }
+          [[ "$DEPLOY_TAG" =~ ^[A-Za-z0-9._-]{1,128}$ ]] || { echo "invalid tag"; exit 1; }
+          [[ -z "$DEPLOY_DIGEST" || "$DEPLOY_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "invalid digest"; exit 1; }
+          [[ "$GHCR_USER" =~ ^[A-Za-z0-9-]{1,39}$ ]] || { echo "invalid GHCR user"; exit 1; }
+      # TODO: pin by SHA after verifying the commit (not pinned: SHA not known with certainty).
+      - uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          args: --accept-routes=false
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<EOF
+          Host $SERVER
+            User $SERVER_USER
+            IdentityFile ~/.ssh/id_deploy
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            UserKnownHostsFile ~/.ssh/known_hosts
+            ConnectTimeout 20
+            ServerAliveInterval 15
+            ServerAliveCountMax 4
+          EOF
+      - name: Copy deploy files
+        # Staged in .incoming; deploy.sh moves them into place only after its preflight passes.
+        run: |
+          tar -cf - docker-compose.yml docker/garage/garage.toml docker/garage/init.sh scripts/deploy.sh \
+            | ssh "$SERVER" 'mkdir -p ~/beanie/.incoming && rm -rf ~/beanie/.incoming/* && tar -xf - -C ~/beanie/.incoming'
+      - name: Deploy (detached on server, polled)
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          echo "::add-mask::$GHCR_TOKEN"
+          printf '%s' "$GHCR_TOKEN" | ssh "$SERVER" "docker login ghcr.io -u '$GHCR_USER' --password-stdin"
+          seen="$(ssh "$SERVER" 'cd ~/beanie && touch deploy.log && wc -l < deploy.log' | tr -d '[:space:]')"
+          # The script copy is swapped by rename (a running deploy keeps its inode). setsid/nohup: a dropped
+          # SSH session cannot kill the deploy half-way. Stdout/stderr go to deploy.stdout (deploy.log is written by log()).
+          ssh "$SERVER" "cd ~/beanie && rm -f deploy.result && install -d scripts && cp .incoming/scripts/deploy.sh scripts/deploy.sh.new && mv -f scripts/deploy.sh.new scripts/deploy.sh && (setsid nohup bash scripts/deploy.sh '$DEPLOY_TAG' '$DEPLOY_DIGEST' >> deploy.stdout 2>&1 < /dev/null &)"
+          deadline=$((SECONDS + 720))
+          while (( SECONDS < deadline )); do
+            sleep 10
+            out="$(ssh "$SERVER" "cd ~/beanie && { cat deploy.result 2>/dev/null || echo PENDING; } && tail -n +$((seen + 1)) deploy.log 2>/dev/null")" \
+              || { echo "poll: ssh failed, retrying"; continue; }
+            first="$(printf '%s\n' "$out" | head -n1)"
+            rest="$(printf '%s\n' "$out" | tail -n +2)"
+            if [[ -n "$rest" ]]; then printf '%s\n' "$rest"; seen=$((seen + $(printf '%s\n' "$rest" | wc -l))); fi
+            case "$first" in
+              "OK $DEPLOY_TAG") echo "deploy OK"; exit 0 ;;
+              FAILED*) echo "deploy FAILED: $first"; ssh "$SERVER" 'tail -n 40 ~/beanie/deploy.stdout' || true; exit 1 ;;
+            esac
+          done
+          echo "deploy timed out after 12 minutes (may still be running on the server)"
+          ssh "$SERVER" 'tail -n 40 ~/beanie/deploy.log' || true
+          exit 1
+      - name: Server docker logout
+        if: always()
+        run: ssh "$SERVER" 'docker logout ghcr.io' || true
+      - name: Remove SSH key
+        if: always()
+        run: rm -f ~/.ssh/id_deploy ~/.ssh/known_hosts ~/.ssh/config

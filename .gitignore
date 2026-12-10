@@ -29,4 +29,10 @@ __pycache__/
 .hypothesis/
 test_*.json
 
-docker/
+# docker/ is tracked now (Dockerfile, healthcheck, garage config); only runtime volumes are ignored
+/garage/
+server_*.log
+.deploy_state
+.deploy.lock
+deploy.log
+deploy.result
