@@ -1,48 +1,23 @@
 {
-  "version": "v3.0.0",
-  "title": "🚀 Beanie Bot v3.0.0 — Đại tu hệ thống",
-  "color": "gold",
+  "version": "v3.0.1",
+  "title": "🔧 Beanie Bot v3.0.1 — Sửa lỗi âm thanh & phản hồi lệnh",
+  "color": "green",
   "fields": [
     {
-      "name": "🧠 AI hiểu dữ liệu server",
-      "value": "- Hỏi AI về giờ voice, coin, sinh nhật, event, kênh của server\n- AI chỉ đọc dữ liệu, chỉ trong server này\n- Thông tin riêng tư của bạn thì chỉ mình bạn thấy\n- AI biết hướng dẫn lệnh: hỏi \"muốn làm X dùng lệnh nào\" là có câu trả lời",
+      "name": "🔊 /say và âm thanh vào phòng",
+      "value": "- Sửa lỗi bot nói nhưng không có tiếng (đèn xanh nháy mà im lặng)\n- Thêm một nhịp im lặng ngắn ở đầu và cuối để không bị mất chữ đầu/cuối\n- Nếu vẫn không nghe được, báo admin để xem log",
       "inline": false
     },
     {
-      "name": "🤖 AI bền hơn",
-      "value": "- Ưu tiên model miễn phí\n- Tự chuyển model khác khi gặp lỗi\n- Trả lời gọn hơn",
+      "name": "🎵 Tải âm thanh tuỳ chỉnh",
+      "value": "- Chỉ giới hạn dung lượng dưới 200KB\n- Không còn giới hạn thời lượng\n- File lỗi hoặc không phải audio sẽ bị từ chối rõ ràng",
       "inline": false
     },
     {
-      "name": "💰 Kinh tế đúng hơn",
-      "value": "- Giảm giá trong shop áp dụng đúng\n- /event tạo sự kiện thật sự có tác dụng\n- Mua và tặng coin có nút xác nhận\n- Không còn mất coin hoặc mua đúp khi bot gặp lỗi\n- Giờ đã mua không bị tính hai lần",
-      "inline": false
-    },
-    {
-      "name": "🎙️ Voice & xếp hạng",
-      "value": "- Không mất giờ voice khi bot khởi động lại\n- Kênh AFK không tính giờ\n- Bot không còn lọt vào bảng xếp hạng\n- Reset tháng an toàn, kể cả khi bot tắt lâu\n- Xem được tổng giờ từ trước đến nay",
-      "inline": false
-    },
-    {
-      "name": "🎂 Banner mới",
-      "value": "- Sinh nhật và Hall of Fame có banner đẹp hơn\n- Không còn lỗi khi bảng xếp hạng quá dài",
-      "inline": false
-    },
-    {
-      "name": "🔊 Âm thanh vào phòng",
-      "value": "- Lưu riêng theo từng server\n- Kiểm tra file khi tải lên\n- Không mất file khi gặp lỗi",
-      "inline": false
-    },
-    {
-      "name": "⛏️ Minecraft",
-      "value": "- Ai cũng dùng được, nhưng lệnh nguy hiểm bị chặn\n- Có giới hạn tốc độ để tránh spam\n- Chờ server mới",
-      "inline": false
-    },
-    {
-      "name": "🛠️ Hạ tầng",
-      "value": "- Chạy bằng Docker\n- Sao lưu dữ liệu hằng ngày\n- Tự động cập nhật và tự quay lại bản cũ nếu lỗi\n- Có log để truy vết sự cố\n- Lúc cập nhật, bot có thể gián đoạn vài giây",
+      "name": "⚡ Lệnh phản hồi ổn định hơn",
+      "value": "- Sửa lỗi \"The application did not respond\" ở /birthday, /birthday_channel, /channel và /wipe\n- Danh sách sinh nhật tải nhanh hơn\n- Lỗi bất ngờ giờ có thông báo thân thiện thay vì im lặng\n- Khi bot cập nhật, lệnh có thể không phản hồi trong vài giây",
       "inline": false
     }
   ],
-  "footer": "Beanie Bot v3.0.0 • Cảm ơn mọi người đã góp ý ❤️"
+  "footer": "Beanie Bot v3.0.1 • Cảm ơn mọi người đã báo lỗi ❤️"
 }

@@ -438,6 +438,7 @@ class AIChatFeature(commands.Cog):
         if not ctx.author.guild_permissions.administrator:
             await ctx.send("You need admin rights to use this.", ephemeral=True)
             return
+        await ctx.defer(ephemeral=True)  # ack first: storage write + gc.collect follow
         guild_id = ctx.guild.id
         self.clear_memory(guild_id)
         await ctx.send("Beanie's memory wiped!", ephemeral=True)

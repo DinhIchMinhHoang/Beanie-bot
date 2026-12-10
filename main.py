@@ -121,16 +121,91 @@ async def drain_ai_queue(bot, timeout=AI_DRAIN_SECONDS):
         await asyncio.wait(pending, timeout=timeout)
 
 
+SLOW_ACK_MS = 1500  # command starting later than this after creation = loop lag / gateway delay, not command code
+LOOP_LAG_MS = 1000
+LOOP_LAG_LOG_EVERY = 30.0
+DENIED_MSG = "❌ Bạn không đủ quyền để dùng lệnh này."
+GENERIC_ERROR_MSG = "❌ Có lỗi xảy ra khi xử lý lệnh. Vui lòng thử lại sau."
+
+
+def interaction_age_ms(interaction):
+    return (discord.utils.utcnow() - interaction.created_at).total_seconds() * 1000
+
+
+def _command_name(interaction):
+    cmd = getattr(interaction, "command", None)
+    return getattr(cmd, "qualified_name", None) or "?"
+
+
+async def _try_reply(interaction, text):
+    """Best-effort ephemeral reply: response if unanswered, else followup. Never raises."""
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(text, ephemeral=True)
+        else:
+            await interaction.response.send_message(text, ephemeral=True)
+    except Exception:
+        logging.warning("Could not send error reply", exc_info=True)
+
+
+class BeanieTree(discord.app_commands.CommandTree):
+    async def interaction_check(self, interaction):
+        """Timing probe: how late did this command start relative to Discord's interaction creation."""
+        age = interaction_age_ms(interaction)
+        if age > SLOW_ACK_MS:
+            logging.warning("slow_ack command=%s age_ms=%d", _command_name(interaction), age)
+        return True
+
+    async def on_error(self, interaction, error):
+        name = _command_name(interaction)
+        guild = getattr(interaction, "guild_id", None)
+        user = getattr(getattr(interaction, "user", None), "id", None)
+        original = getattr(error, "original", None)
+        if (isinstance(error, discord.app_commands.CommandInvokeError)
+                and isinstance(original, discord.NotFound) and original.code == 10062):
+            logging.warning("ack_timeout command=%s guild=%s user=%s age_ms=%d",
+                            name, guild, user, interaction_age_ms(interaction))
+            return
+        if isinstance(error, discord.app_commands.CheckFailure):  # includes MissingPermissions
+            logging.info("check_failed command=%s guild=%s user=%s error=%s", name, guild, user, error)
+            if not interaction.response.is_done():
+                await _try_reply(interaction, DENIED_MSG)
+            return
+        logging.error("Command %s failed (guild=%s user=%s)", name, guild, user, exc_info=error)
+        await _try_reply(interaction, GENERIC_ERROR_MSG)
+
+
+async def monitor_loop_lag(interval=1.0, threshold_ms=LOOP_LAG_MS, log_every=LOOP_LAG_LOG_EVERY):
+    """Measure sleep overshoot; a long overshoot means sync code blocked the event loop."""
+    last_log = None
+    while True:
+        start = time.monotonic()
+        await asyncio.sleep(interval)
+        now = time.monotonic()
+        lag_ms = (now - start - interval) * 1000
+        if lag_ms > threshold_ms and (last_log is None or now - last_log >= log_every):
+            last_log = now
+            logging.warning("loop_lag ms=%d", lag_ms)
+
+
 class BeanieBot(commands.Bot):
     def __init__(self, *args, **kwargs):
+        kwargs.setdefault("tree_cls", BeanieTree)
         super().__init__(*args, **kwargs)
         self.shutting_down = False
         self.startup_done = False  # on_ready work that must run once per process
         self._closed_once = False
+        self._lag_task = None
+
+    def start_lag_monitor(self):
+        """Idempotent: one monitor task per process."""
+        if self._lag_task is None or self._lag_task.done():
+            self._lag_task = asyncio.create_task(monitor_loop_lag())
 
     async def setup_hook(self):
         """Runs once before the gateway connects: open storage, find ffmpeg, load all cogs."""
         global FFMPEG_EXEC
+        self.start_lag_monitor()
         FFMPEG_EXEC = find_ffmpeg() or "ffmpeg"
         try:
             await asyncio.to_thread(BotConfig.get_storage)
@@ -155,6 +230,8 @@ class BeanieBot(commands.Bot):
         try:
             await drain_ai_queue(self)
             heartbeat_loop.cancel()
+            if self._lag_task is not None:
+                self._lag_task.cancel()
             await super().close()
         finally:
             try:

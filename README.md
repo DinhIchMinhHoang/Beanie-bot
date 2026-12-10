@@ -837,6 +837,6 @@ Happy botting! 🚀
 ---
 
 **Last Updated**: March 15, 2026
-**Version**: 3.0.0
+**Version**: 3.0.1
 **Status**: Production Ready ✅
 

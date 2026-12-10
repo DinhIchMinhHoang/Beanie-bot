@@ -25,6 +25,8 @@ def _interaction(guild_id=GID):
     i = MagicMock()
     i.guild_id = guild_id
     i.response.send_message = AsyncMock()
+    i.response.defer = AsyncMock()
+    i.followup.send = AsyncMock()
     i.user.guild_permissions.administrator = True
     return i
 
@@ -72,7 +74,7 @@ async def test_channel_edit_rejects_nan_inf(storage):
     for bad in (float("nan"), float("inf"), -1.0):
         i = _interaction()
         await ct.ChannelTrackingFeature.channel_edit.callback(f, i, "55", bad)
-        assert "❌" in i.response.send_message.call_args[0][0]
+        assert "❌" in i.followup.send.call_args[0][0]
 
 
 async def test_channel_add_rejects_other_guild_channel(storage):
@@ -91,4 +93,4 @@ async def test_channel_list_caps_at_25_fields(storage):
     f = make_channel_track(storage, _bot(_guild()))
     i = _interaction()
     await ct.ChannelTrackingFeature.channel_list.callback(f, i)
-    assert len(i.response.send_message.call_args.kwargs["embed"].fields) == 25
+    assert len(i.followup.send.call_args.kwargs["embed"].fields) == 25
