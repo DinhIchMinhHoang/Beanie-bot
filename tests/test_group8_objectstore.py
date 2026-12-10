@@ -122,7 +122,7 @@ def test_playback_downloads_on_cache_miss(base):
                 await feat.play_entrance_sound(member, MagicMock(id=1), "Immortal", {"type": "file"})
             except RuntimeError:
                 pass
-            return ff.call_args
+            return ff.call_args_list[0]  # first call = the custom file (TTS fallback source is now built before connect)
 
     call = asyncio.run(go())
     cf = GuildConfig.get_user_sfx_path(GID, UID, ".mp3")

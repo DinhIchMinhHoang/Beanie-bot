@@ -6,6 +6,7 @@ Handles birthday management and automatic birthday notifications.
 import discord
 from discord.ext import commands, tasks
 from discord import app_commands
+import asyncio
 import logging
 import gc
 import random
@@ -167,34 +168,60 @@ class BirthdayFeature(commands.Cog):
                 await interaction.response.send_message("❌ Invalid user.", ephemeral=True)
                 return
             
+            await interaction.response.defer(ephemeral=True)  # ack first: storage I/O follows
             birthdays = self.load_birthdays(guild_id)
             birthdays[str(user_id)] = normalized_date
             self.save_birthdays(guild_id, birthdays)
-            
-            await interaction.response.send_message(f"✅ Birthday for {user.display_name} set to {normalized_date}!", ephemeral=True)
+
+            await interaction.followup.send(f"✅ Birthday for {user.display_name} set to {normalized_date}!", ephemeral=True)
             gc.collect()
-        
+
         elif normalized_action == "list":
+            await interaction.response.defer(ephemeral=True)  # ack first: storage + user lookups follow
             birthdays = self.load_birthdays(guild_id)
             if not birthdays:
-                await interaction.response.send_message("📅 No birthdays registered yet.", ephemeral=True)
+                await interaction.followup.send("📅 No birthdays registered yet.", ephemeral=True)
                 return
-            
+
+            names = await self._resolve_names(interaction, list(birthdays))
             msg = "📅 **Registered Birthdays:**\n"
             for user_id, date_str in birthdays.items():
-                try:
-                    member = await interaction.client.fetch_user(int(user_id))
-                    name = member.display_name if member else f"<@{user_id}>"
-                except (discord.NotFound, discord.HTTPException):
-                    logging.debug(f"User {user_id} not found when listing birthdays")
-                    name = f"<@{user_id}>"
-                except Exception as e:
-                    logging.error(f"Error fetching user {user_id}: {e}")
-                    name = f"<@{user_id}>"
-                msg += f"• {name}: {date_str}\n"
-            
-            await interaction.response.send_message(msg, ephemeral=True)
+                msg += f"• {names[user_id]}: {date_str}\n"
+
+            await interaction.followup.send(msg, ephemeral=True)
             gc.collect()
+
+    async def _resolve_names(self, interaction, user_ids):
+        """Cached members first, the rest fetched concurrently (bounded) under one total timeout."""
+        names = {}
+        guild = interaction.guild
+        sem = asyncio.Semaphore(5)
+
+        async def fetch(user_id):
+            try:
+                async with sem:
+                    user = await interaction.client.fetch_user(int(user_id))
+                if user:
+                    names[user_id] = user.display_name
+            except (discord.NotFound, discord.HTTPException):
+                logging.debug(f"User {user_id} not found when listing birthdays")
+            except Exception as e:
+                logging.error(f"Error fetching user {user_id}: {e}")
+
+        missing = []
+        for user_id in user_ids:
+            member = guild.get_member(int(user_id)) if guild is not None else None
+            name = getattr(member, "display_name", None)
+            if isinstance(name, str):
+                names[user_id] = name
+            else:
+                missing.append(user_id)
+        if missing:
+            try:
+                await asyncio.wait_for(asyncio.gather(*(fetch(u) for u in missing)), timeout=8)
+            except asyncio.TimeoutError:
+                logging.warning("birthday list: user lookups timed out, using mentions")
+        return {u: names.get(u, f"<@{u}>") for u in user_ids}
 
     @app_commands.command(name="birthday_channel", description="Manage birthday announcement channels")
     @app_commands.describe(
@@ -218,8 +245,7 @@ class BirthdayFeature(commands.Cog):
             return
         
         guild_id = interaction.guild.id
-        guild_config = self.config.get_guild_config(guild_id)
-        
+
         # Validate action
         valid_actions = ["set", "add", "remove", "list"]
         is_valid, normalized_action = Validator.validate_action(action, valid_actions)
@@ -230,23 +256,7 @@ class BirthdayFeature(commands.Cog):
             )
             return
 
-        if normalized_action == "list":
-            channel_ids = guild_config.get_birthday_channel_ids()
-            if not channel_ids:
-                await interaction.response.send_message(
-                    "📭 No birthday announcement channels configured yet.",
-                    ephemeral=True,
-                )
-                return
-
-            mentions = [f"<#{channel_id}>" for channel_id in channel_ids]
-            await interaction.response.send_message(
-                "🎂 Birthday announcement channels:\n" + "\n".join(f"• {m}" for m in mentions),
-                ephemeral=True,
-            )
-            return
-
-        if channel is None:
+        if normalized_action != "list" and channel is None:
             await interaction.response.send_message(
                 "❌ You must provide a text channel for this action.",
                 ephemeral=True,
@@ -254,17 +264,37 @@ class BirthdayFeature(commands.Cog):
             return
 
         # Validate channel format
-        is_valid, channel_id = Validator.validate_channel_id(channel.id)
-        if not is_valid:
-            await interaction.response.send_message(
-                "❌ Invalid channel.",
+        if normalized_action != "list":
+            is_valid, channel_id = Validator.validate_channel_id(channel.id)
+            if not is_valid:
+                await interaction.response.send_message(
+                    "❌ Invalid channel.",
+                    ephemeral=True,
+                )
+                return
+
+        await interaction.response.defer(ephemeral=True)  # ack first: guild config I/O follows
+        guild_config = self.config.get_guild_config(guild_id)
+
+        if normalized_action == "list":
+            channel_ids = guild_config.get_birthday_channel_ids()
+            if not channel_ids:
+                await interaction.followup.send(
+                    "📭 No birthday announcement channels configured yet.",
+                    ephemeral=True,
+                )
+                return
+
+            mentions = [f"<#{channel_id}>" for channel_id in channel_ids]
+            await interaction.followup.send(
+                "🎂 Birthday announcement channels:\n" + "\n".join(f"• {m}" for m in mentions),
                 ephemeral=True,
             )
             return
 
         if normalized_action == "set":
             guild_config.set_birthday_channel_ids([channel_id])
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"✅ Birthday channel set to {channel.mention}.",
                 ephemeral=True,
             )
@@ -273,13 +303,13 @@ class BirthdayFeature(commands.Cog):
         if normalized_action == "add":
             added = guild_config.add_birthday_channel_id(channel_id)
             if not added:
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     f"⚠️ {channel.mention} is already in the birthday channel list.",
                     ephemeral=True,
                 )
                 return
 
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"✅ Added {channel.mention} to birthday announcement channels.",
                 ephemeral=True,
             )
@@ -288,13 +318,13 @@ class BirthdayFeature(commands.Cog):
         if normalized_action == "remove":
             removed = guild_config.remove_birthday_channel_id(channel_id)
             if not removed:
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     f"⚠️ {channel.mention} is not currently configured.",
                     ephemeral=True,
                 )
                 return
 
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"✅ Removed {channel.mention} from birthday announcement channels.",
                 ephemeral=True,
             )

@@ -199,7 +199,7 @@ async def test_force_reset_footer_and_bots_excluded(storage, monkeypatch):
 
 def test_patch_notes_valid():
     data = json.loads((ROOT / "patch_notes.json").read_text(encoding="utf-8"))
-    assert data["version"] == "v3.0.0"
+    assert data["version"] == "v3.0.1"
     assert data["color"] in {"blue", "gold", "red", "green", "purple", "orange"}
     fields = data["fields"]
     assert 1 <= len(fields) <= 9

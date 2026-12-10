@@ -29,7 +29,11 @@ from core.guild_config import GuildConfig
 from features.economy import get_coin_multiplier
 
 MAX_RESTART_CREDIT = 600  # seconds credited after a restart (downtime beyond this is not credited)
-MAX_ENTRY_SECONDS = 10
+VOICE_READY_MAX_WAIT = 4.0   # bounded wait for DAVE (E2EE) readiness
+VOICE_SETTLE_DELAY = 0.4     # safety net after ready, before first frame
+VOICE_TAIL_DELAY = 0.6       # let the last frames reach listeners before disconnecting
+# ffmpeg: 0.3 s leading silence, 0.5 s trailing silence (no duration cap)
+VOICE_FFMPEG_OPTIONS = "-af adelay=300:all=1,apad=pad_dur=0.5"
 
 
 def _rm(path):
@@ -55,16 +59,6 @@ def _validate_audio(path, ext, max_bytes=None):
         ok = head[:3] == b"ID3" or (len(head) >= 2 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0)
     if not ok:
         return "File không phải audio hợp lệ!"
-    ffprobe = shutil.which("ffprobe")
-    if ffprobe:  # skipped silently when ffprobe is missing
-        try:
-            out = subprocess.run(
-                [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
-                capture_output=True, text=True, timeout=10).stdout.strip()
-            if float(out) > MAX_ENTRY_SECONDS:
-                return f"Audio quá dài! Tối đa {MAX_ENTRY_SECONDS} giây."
-        except (ValueError, OSError, subprocess.SubprocessError):
-            pass
     return None
 
 
@@ -165,6 +159,8 @@ class VoiceTrackingFeature(commands.Cog):
         self.audio_lock = asyncio.Lock()
         self.say_queue = asyncio.Queue(maxsize=10)
         self.say_cooldowns = {}  # {(guild_id, user_id): timestamp}
+
+        self._log_opus_status()
 
         # Start background tasks
         self.update_leaderboard.start()
@@ -854,6 +850,83 @@ class VoiceTrackingFeature(commands.Cog):
         except Exception as e:
             logging.error(f"Failed to reset entry setting for {user_id}: {e}")
 
+    @staticmethod
+    def _log_opus_status():
+        try:
+            loaded = discord.opus.is_loaded() or discord.opus._load_default()
+        except Exception:
+            logging.exception("opus check crashed")
+            return
+        if loaded:
+            logging.info("Voice: libopus loaded")
+        else:
+            logging.error("Voice: libopus NOT loaded - voice playback will fail")
+
+    @staticmethod
+    def _dave_info(voice_client):
+        """(ready, dave protocol version). Ready = no DAVE negotiated, or the MLS session can encrypt.
+        Reads the library's private _connection state (no public readiness API in discord.py 2.7)."""
+        conn = getattr(voice_client, "_connection", None)
+        version = getattr(conn, "dave_protocol_version", 0)
+        if not version:
+            return True, "n/a"
+        return bool(getattr(conn, "can_encrypt", False)), version
+
+    async def _play_in_channel(self, voice_channel, path, *, max_wait=None, on_source_error=None):
+        """Connect (or reuse), wait for DAVE-ready, play `path` padded (no duration cap), disconnect once playback ended.
+        Never raises; returns True when playback finished. Caller holds audio_lock."""
+        max_wait = VOICE_READY_MAX_WAIT if max_wait is None else max_wait
+        guild = voice_channel.guild
+        voice_client, connected_here = None, False
+        try:
+            try:
+                source = discord.FFmpegPCMAudio(path, executable=self.ffmpeg_exec, options=VOICE_FFMPEG_OPTIONS)
+            except Exception:
+                if on_source_error:
+                    on_source_error()
+                raise
+            t0 = time.monotonic()
+            for vc in self.bot.voice_clients:
+                if vc.guild.id == guild.id and vc.is_connected():
+                    voice_client = vc
+                    break
+            if voice_client is None:
+                voice_client = await voice_channel.connect()
+                connected_here = True
+            elif voice_client.channel.id != voice_channel.id:
+                await voice_client.move_to(voice_channel)
+            t1 = time.monotonic()
+            ready, dave = self._dave_info(voice_client)
+            while not ready and time.monotonic() - t1 < max_wait:
+                await asyncio.sleep(0.1)
+                ready, dave = self._dave_info(voice_client)
+            t2 = time.monotonic()
+            await asyncio.sleep(VOICE_SETTLE_DELAY)
+            voice_client.play(source)
+            t3 = time.monotonic()
+            while voice_client.is_playing():
+                await asyncio.sleep(0.1)
+            dur = time.monotonic() - t3
+            await asyncio.sleep(VOICE_TAIL_DELAY)
+            await voice_client.disconnect()
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                size = -1
+            logging.info(
+                f"voice_play guild={guild.id} channel={voice_channel.id} connect_ms={int((t1 - t0) * 1000)} "
+                f"ready_ms={int((t2 - t1) * 1000)} dave={dave}{'' if ready else '(not-ready)'} "
+                f"bytes={size} duration_ms={int(dur * 1000)}")
+            return True
+        except Exception:
+            logging.exception(f"voice playback failed guild={getattr(guild, 'id', '?')}")
+            if connected_here and voice_client is not None:
+                try:
+                    await voice_client.disconnect()
+                except Exception:
+                    pass
+            return False
+
     async def play_entrance_sound(self, member, voice_channel, rank_name, user_settings):
         """Play entrance sound for a user joining voice channel."""
         try:
@@ -888,79 +961,28 @@ class VoiceTrackingFeature(commands.Cog):
                         self._reset_entry_setting(guild_id, user_id, user_settings)
                     else:
                         # Play custom file
-                        voice_client = None
-                        connected_here = False
-                        try:
-                            logging.info(f"Found custom entrance file for {member.display_name} ({member.id}): {audio_file}")
-                            try:
-                                source = discord.FFmpegPCMAudio(audio_file, executable=self.ffmpeg_exec)
-                            except Exception as e:
-                                logging.error(f"Unreadable custom entrance for {member.display_name}: {e}")
-                                _rm(audio_file)
-                                self._reset_entry_setting(guild_id, user_id, user_settings)
-                                raise
-                            # Find existing voice client for this guild
-                            for vc in self.bot.voice_clients:
-                                if vc.guild.id == member.guild.id and vc.channel.id == voice_channel.id:
-                                    voice_client = vc
-                                    break
-                            
-                            if not voice_client:
-                                voice_client = await voice_channel.connect()
-                                connected_here = True
+                        logging.info(f"Found custom entrance file for {member.display_name} ({member.id}): {audio_file}")
 
-                            voice_client.play(source)
+                        def _bad_source():
+                            logging.error(f"Unreadable custom entrance for {member.display_name} ({member.id})")
+                            _rm(audio_file)
+                            self._reset_entry_setting(guild_id, user_id, user_settings)
 
-                            # Wait for playback to finish
-                            while voice_client.is_playing():
-                                await asyncio.sleep(0.1)
-
-                            await voice_client.disconnect()
+                        if await self._play_in_channel(voice_channel, audio_file, on_source_error=_bad_source):
                             return
-                        except Exception as e:
-                            logging.error(f"Failed to play custom entrance for {member.display_name}: {e}")
-                            if connected_here:
-                                try:
-                                    await voice_client.disconnect()
-                                except Exception:
-                                    pass
-                
+                        logging.error(f"Failed to play custom entrance for {member.display_name}")
+
                 # Default: Generate TTS "Xin chào {name}" for Diamond/Elite or fallback
                 if rank_name in ["Diamond", "Elite", "Immortal", "Legendary"]:
                     temp_file = GuildConfig.get_temp_tts_path(f"tts_entrance_{member.id}")
-                    voice_client = None
-                    connected_here = False
                     try:
                         message = f"Xin chào {member.display_name}"
                         logging.info(f"Generating TTS entrance for {member.display_name} ({member.id}): '{message}'")
                         tts = gTTS(text=message, lang='vi', slow=False)
                         await asyncio.to_thread(tts.save, temp_file)
-                        
-                        # Play TTS
-                        for vc in self.bot.voice_clients:
-                            if vc.guild.id == member.guild.id and vc.channel.id == voice_channel.id:
-                                voice_client = vc
-                                break
-
-                        if not voice_client:
-                            voice_client = await voice_channel.connect()
-                            connected_here = True
-
-                        voice_client.play(discord.FFmpegPCMAudio(temp_file, executable=self.ffmpeg_exec))
-                        
-                        # Wait for playback to finish
-                        while voice_client.is_playing():
-                            await asyncio.sleep(0.1)
-                        
-                        await voice_client.disconnect()
-                        
+                        await self._play_in_channel(voice_channel, temp_file)
                     except Exception as e:
                         logging.error(f"Failed to play default entrance TTS for {member.display_name}: {e}")
-                        if connected_here:
-                            try:
-                                await voice_client.disconnect()
-                            except Exception:
-                                pass
                     finally:
                         # Delete temp file
                         _rm(temp_file)
@@ -1001,42 +1023,12 @@ class VoiceTrackingFeature(commands.Cog):
                 
                 # Acquire audio lock and play
                 async with self.audio_lock:
-                    voice_client = None
-                    connected_here = False
                     try:
-                        # Connect to voice
-                        for vc in self.bot.voice_clients:
-                            if vc.guild.id == interaction.guild.id:
-                                voice_client = vc
-                                break
-                        
-                        if not voice_client or not voice_client.is_connected():
-                            voice_client = await voice_channel.connect()
-                            connected_here = True
-                        elif voice_client.channel.id != voice_channel.id:
-                            await voice_client.move_to(voice_channel)
-                        
-                        # Play audio
-                        voice_client.play(discord.FFmpegPCMAudio(temp_file, executable=self.ffmpeg_exec))
-                        
-                        # Wait for playback to finish
-                        while voice_client.is_playing():
-                            await asyncio.sleep(0.1)
-                        
-                        # Disconnect
-                        await voice_client.disconnect()
-                        
-                    except Exception as e:
-                        logging.error(f"Say playback error: {e}")
-                        if connected_here:
+                        if not await self._play_in_channel(voice_channel, temp_file):
                             try:
-                                await voice_client.disconnect()
+                                await interaction.followup.send("❌ Playback failed (xem log).", ephemeral=True)
                             except Exception:
                                 pass
-                        try:
-                            await interaction.followup.send(f"❌ Playback failed: {e}", ephemeral=True)
-                        except:
-                            pass
                     finally:
                         # Always delete the temp file
                         try:

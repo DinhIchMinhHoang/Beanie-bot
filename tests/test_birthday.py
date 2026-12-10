@@ -92,8 +92,8 @@ class TestBirthdayFeature:
                 assert saved_data[str(mock_member.id)] == "25/12"
                 
                 # Should send success message
-                mock_interaction.response.send_message.assert_called_once()
-                call_args = mock_interaction.response.send_message.call_args
+                mock_interaction.followup.send.assert_called_once()
+                call_args = mock_interaction.followup.send.call_args
                 assert "✅" in call_args[0][0]
     
     @pytest.mark.asyncio
@@ -110,8 +110,8 @@ class TestBirthdayFeature:
                 date=None
             )
             
-            mock_interaction.response.send_message.assert_called_once()
-            call_args = mock_interaction.response.send_message.call_args
+            mock_interaction.followup.send.assert_called_once()
+            call_args = mock_interaction.followup.send.call_args
             assert "No birthdays" in call_args[0][0]
     
     @pytest.mark.asyncio
@@ -137,8 +137,8 @@ class TestBirthdayFeature:
                 date=None
             )
             
-            mock_interaction.response.send_message.assert_called_once()
-            call_args = mock_interaction.response.send_message.call_args
+            mock_interaction.followup.send.assert_called_once()
+            call_args = mock_interaction.followup.send.call_args
             message = call_args[0][0]
             assert "User1" in message
             assert "25/12" in message
@@ -287,8 +287,8 @@ class TestBirthdayFeature:
         )
 
         guild_config.add_birthday_channel_id.assert_called_once_with(555444333)
-        mock_interaction.response.send_message.assert_called_once()
-        sent_text = mock_interaction.response.send_message.call_args[0][0]
+        mock_interaction.followup.send.assert_called_once()
+        sent_text = mock_interaction.followup.send.call_args[0][0]
         assert "✅" in sent_text
 
     @pytest.mark.asyncio
@@ -305,8 +305,8 @@ class TestBirthdayFeature:
             channel=None,
         )
 
-        mock_interaction.response.send_message.assert_called_once()
-        sent_text = mock_interaction.response.send_message.call_args[0][0]
+        mock_interaction.followup.send.assert_called_once()
+        sent_text = mock_interaction.followup.send.call_args[0][0]
         assert "<#111>" in sent_text
         assert "<#222>" in sent_text
 

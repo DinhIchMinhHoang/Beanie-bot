@@ -284,35 +284,36 @@ class ChannelTrackingFeature(commands.Cog):
     @app_commands.describe(channel_id="Discord voice channel ID")
     async def channel_add(self, interaction: discord.Interaction, channel_id: str):
         """Add a voice channel to tracking."""
+        await interaction.response.defer(ephemeral=True)  # ack first: storage I/O follows
         try:
             ch_id = int(channel_id)
         except ValueError:
-            await interaction.response.send_message("❌ Invalid channel ID", ephemeral=True)
+            await interaction.followup.send("❌ Invalid channel ID", ephemeral=True)
             return
-        
+
         guild_id = interaction.guild_id
         storage = self._get_storage()
         if storage is None:
-            await interaction.response.send_message("❌ Storage unavailable", ephemeral=True)
+            await interaction.followup.send("❌ Storage unavailable", ephemeral=True)
             return
-        
+
         # Verify channel exists and is voice
         channel = self.bot.get_channel(ch_id)
         if (not channel or not isinstance(channel, discord.VoiceChannel)
                 or channel.guild.id != guild_id):
-            await interaction.response.send_message("❌ Channel not found or not a voice channel", ephemeral=True)
+            await interaction.followup.send("❌ Channel not found or not a voice channel", ephemeral=True)
             return
-        
+
         # Check if already tracked
         tracked = storage.load_tracked_channels(guild_id)
         if ch_id in tracked:
-            await interaction.response.send_message(f"⚠️ Channel {channel.name} is already tracked", ephemeral=True)
+            await interaction.followup.send(f"⚠️ Channel {channel.name} is already tracked", ephemeral=True)
             return
-        
+
         # Add to tracking
         storage.add_tracked_channel(guild_id, ch_id)
-        
-        await interaction.response.send_message(
+
+        await interaction.followup.send(
             f"✅ Started tracking **{channel.name}**\n`{ch_id}`",
             ephemeral=True
         )
@@ -321,22 +322,23 @@ class ChannelTrackingFeature(commands.Cog):
     @app_commands.describe(channel_id="Discord voice channel ID")
     async def channel_remove(self, interaction: discord.Interaction, channel_id: str):
         """Remove a voice channel from tracking."""
+        await interaction.response.defer(ephemeral=True)  # ack first: storage I/O follows
         try:
             ch_id = int(channel_id)
         except ValueError:
-            await interaction.response.send_message("❌ Invalid channel ID", ephemeral=True)
+            await interaction.followup.send("❌ Invalid channel ID", ephemeral=True)
             return
-        
+
         guild_id = interaction.guild_id
         storage = self._get_storage()
         if storage is None:
-            await interaction.response.send_message("❌ Storage unavailable", ephemeral=True)
+            await interaction.followup.send("❌ Storage unavailable", ephemeral=True)
             return
-        
+
         # Check if tracked
         tracked = storage.load_tracked_channels(guild_id)
         if ch_id not in tracked:
-            await interaction.response.send_message("❌ Channel not in tracking", ephemeral=True)
+            await interaction.followup.send("❌ Channel not in tracking", ephemeral=True)
             return
         
         # Get channel name
@@ -351,7 +353,7 @@ class ChannelTrackingFeature(commands.Cog):
         if ch_id in self.channel_occupancy:
             del self.channel_occupancy[ch_id]
         
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"✅ Stopped tracking **{ch_name}**",
             ephemeral=True
         )
@@ -359,16 +361,17 @@ class ChannelTrackingFeature(commands.Cog):
     @channel.command(name="list", description="View all tracked voice channels with all-time totals")
     async def channel_list(self, interaction: discord.Interaction):
         """List all tracked channels with their all-time stats."""
+        await interaction.response.defer(ephemeral=True)  # ack first: storage I/O follows
         guild_id = interaction.guild_id
         storage = self._get_storage()
         if storage is None:
-            await interaction.response.send_message("❌ Storage unavailable", ephemeral=True)
+            await interaction.followup.send("❌ Storage unavailable", ephemeral=True)
             return
-        
+
         tracked = storage.load_tracked_channels(guild_id)
-        
+
         if not tracked:
-            await interaction.response.send_message("📭 No channels are being tracked yet", ephemeral=True)
+            await interaction.followup.send("📭 No channels are being tracked yet", ephemeral=True)
             return
         
         embed = discord.Embed(
@@ -396,7 +399,7 @@ class ChannelTrackingFeature(commands.Cog):
         note = f" | showing 25 of {len(tracked)}" if len(tracked) > 25 else ""
         embed.set_footer(text=f"Updated at {now.strftime('%d/%m/%Y %H:%M')} (Vietnam Time){note}")
         
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await interaction.followup.send(embed=embed, ephemeral=True)
     
     @channel.command(name="edit", description="(Admin) Manually edit channel stats")
     @app_commands.describe(
@@ -405,31 +408,32 @@ class ChannelTrackingFeature(commands.Cog):
     )
     async def channel_edit(self, interaction: discord.Interaction, channel_id: str, hours: float):
         """Manually edit channel stats (admin only)."""
+        await interaction.response.defer(ephemeral=True)  # ack first: storage I/O follows
         # Admin check
         if not interaction.user.guild_permissions.administrator:
-            await interaction.response.send_message("❌ Administrator permission required", ephemeral=True)
+            await interaction.followup.send("❌ Administrator permission required", ephemeral=True)
             return
-        
+
         try:
             ch_id = int(channel_id)
         except ValueError:
-            await interaction.response.send_message("❌ Invalid channel ID", ephemeral=True)
+            await interaction.followup.send("❌ Invalid channel ID", ephemeral=True)
             return
-        
+
         if not math.isfinite(hours) or hours < 0:
-            await interaction.response.send_message("❌ Hours must be a non-negative finite number", ephemeral=True)
+            await interaction.followup.send("❌ Hours must be a non-negative finite number", ephemeral=True)
             return
-        
+
         guild_id = interaction.guild_id
         storage = self._get_storage()
         if storage is None:
-            await interaction.response.send_message("❌ Storage unavailable", ephemeral=True)
+            await interaction.followup.send("❌ Storage unavailable", ephemeral=True)
             return
-        
+
         # Check if tracked
         tracked = storage.load_tracked_channels(guild_id)
         if ch_id not in tracked:
-            await interaction.response.send_message("❌ Channel not in tracking", ephemeral=True)
+            await interaction.followup.send("❌ Channel not in tracking", ephemeral=True)
             return
         
         # Convert hours to seconds
@@ -443,7 +447,7 @@ class ChannelTrackingFeature(commands.Cog):
         channel = self.bot.get_channel(ch_id)
         ch_name = channel.name if channel else f"Channel {ch_id}"
         
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"✅ Updated **{ch_name}** to **{hours}h** for {period}",
             ephemeral=True
         )
